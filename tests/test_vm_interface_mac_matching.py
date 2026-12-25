@@ -1,0 +1,278 @@
+"""Staged VM interface and IP sync must agree on the NetBox interface ID."""
+
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from netbox_sdk.client import ApiResponse
+
+from proxbox_api import netbox_rest
+from proxbox_api.routes.virtualization.virtual_machines import sync_vm
+from proxbox_api.services.sync import network
+
+MAC = "aa:bb:cc:dd:ee:ff"
+IP = "192.0.2.10/24"
+
+
+def _stage(monkeypatch, rows, *, agent=False, strategy="legacy_rename", use_names=True):
+    guest: list[dict[str, object]] = []
+    config = f"hwaddr={MAC.upper()},bridge=vmbr0,ip={IP}"
+    if agent:
+        config = f"virtio={MAC.upper()},bridge=vmbr0"
+        guest.append(
+            {
+                "name": "ens18",
+                "mac_address": MAC,
+                "ip_addresses": [
+                    {"ip_address": "192.0.2.10", "prefix": 24, "ip_address_type": "ipv4"}
+                ],
+            }
+        )
+    source = SimpleNamespace(
+        netbox_vm={"id": 11},
+        resource_node="pve-a",
+        endpoint_id=7,
+        cluster_name="example",
+        vm_name="example-vm",
+        vm_dns_name=None,
+        vm_config={"net0": config},
+        guest_agent_interfaces=guest,
+        guest_by_name={entry["name"]: entry for entry in guest},
+        guest_by_mac=sync_vm.build_guest_mac_index(guest),
+    )
+    context = SimpleNamespace(
+        nb=object(),
+        tag_refs=[],
+        websocket=None,
+        use_websocket=False,
+        use_guest_agent_interface_name=use_names,
+        normalized_interface_strategy=strategy,
+        ignore_ipv6_link_local_addresses=True,
+        primary_ip_preference="ipv4",
+        now=datetime.now(timezone.utc),
+    )
+    fetch = AsyncMock(return_value=rows)
+    if rows is not None:
+        monkeypatch.setattr(netbox_rest, "rest_list_async", fetch)
+    return context, source, fetch
+
+
+@pytest.mark.parametrize("agent", [True, False])
+async def test_existing_guest_nic_keeps_name_and_ip_owner(monkeypatch, agent):
+    nic = {
+        "id": 42,
+        "virtual_machine": {"id": 11},
+        "name": "ens18",
+        "primary_mac_address": {"mac_address": MAC.replace(":", "-")},
+    }
+    context, source, fetch = _stage(monkeypatch, [nic], agent=agent)
+    payloads, metadata = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["ens18"]
+    assert list(metadata) == ["11:ens18"]
+    assert fetch.await_count == 1
+
+    ips, primary, info = await sync_vm._collect_vm_ip_networks(context, source)
+    assert [ip["assigned_object_id"] for ip in ips] == [42]
+    assert primary[0]["address"] == IP
+    assert info[(IP, 42)]["interface_id"] == 42
+    assert info[(IP, 42)]["interface_name"] == "ens18"
+    assert fetch.await_args.kwargs["query"]["virtual_machine_id"] == 11
+
+
+async def test_silent_qemu_agent_preserves_interface_without_inventing_ips(monkeypatch):
+    nic = {
+        "id": 42,
+        "virtual_machine": {"id": 11},
+        "name": "ens18",
+        "mac_address": MAC,
+        "enabled": True,
+        "tags": [],
+    }
+
+    async def request(method, path, *, query=None, **kwargs):
+        assert method == "GET"
+        assert path == "/api/virtualization/interfaces/"
+        body = {"count": 1, "next": None, "previous": None, "results": [nic]}
+        return ApiResponse(status=200, text=json.dumps(body))
+
+    context, source, _ = _stage(monkeypatch, None)
+    context.nb = SimpleNamespace(client=SimpleNamespace(request=request))
+    source.vm_config["net0"] = f"virtio={MAC},bridge=vmbr0"
+    monkeypatch.setattr(network, "_write_vm_interface_sidecars_for_bulk_result", AsyncMock())
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    _, ids = await network.bulk_reconcile_vm_interfaces(context.nb, payloads)
+    assert ids == {("ens18", 11): 42}
+    assert await sync_vm._collect_vm_ip_networks(context, source) == ([], [], {})
+
+
+async def test_failed_inventory_read_does_not_plan_a_new_slot(monkeypatch):
+    context, source, fetch = _stage(monkeypatch, [])
+    fetch.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await sync_vm._build_vm_interface_payloads(context, source)
+
+
+@pytest.mark.parametrize("strategy,use_names", [("guest_os_model", True), ("legacy_rename", False)])
+async def test_config_naming_does_not_adopt_guest_name(monkeypatch, strategy, use_names):
+    nic = {"id": 42, "virtual_machine": 11, "name": "ens18", "mac_address": MAC}
+    context, source, fetch = _stage(monkeypatch, [nic], strategy=strategy, use_names=use_names)
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["net0"]
+    fetch.assert_not_awaited()
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert ips == []
+
+
+async def test_ip_stage_finds_config_slot_when_guest_name_is_missing(monkeypatch):
+    nic = {"id": 42, "virtual_machine": 11, "name": "net0", "mac_address": MAC}
+    context, source, _ = _stage(monkeypatch, [nic], agent=True)
+    ips, _, info = await sync_vm._collect_vm_ip_networks(context, source)
+    assert [ip["assigned_object_id"] for ip in ips] == [42]
+    assert info[(IP, 42)]["interface_name"] == "net0"
+
+
+@pytest.mark.parametrize("name", ["net0", "ens18"])
+async def test_exact_name_precedes_mac(monkeypatch, name):
+    rows = [
+        {"id": 42, "virtual_machine": 11, "name": name, "mac_address": MAC},
+        {"id": 43, "virtual_machine": 11, "name": "other", "mac_address": MAC},
+    ]
+    context, source, _ = _stage(monkeypatch, rows, agent=name == "ens18")
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == [name]
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert [ip["assigned_object_id"] for ip in ips] == [42]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"id": 42, "virtual_machine": 12, "name": "ens18", "mac_address": MAC}],
+        [{"id": 42, "virtual_machine": {"id": 12}, "name": "net0", "mac_address": MAC}],
+        [
+            {"id": 42, "virtual_machine": 11, "name": "ens18", "mac_address": MAC},
+            {"id": 43, "virtual_machine": 11, "name": "ens19", "mac_address": MAC.upper()},
+        ],
+    ],
+    ids=["foreign-mac", "foreign-name", "ambiguous"],
+)
+async def test_no_guess_for_foreign_or_ambiguous_macs(monkeypatch, rows):
+    context, source, _ = _stage(monkeypatch, rows)
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["net0"]
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert ips == []
+
+
+async def test_ip_alias_does_not_override_conflicting_mac(monkeypatch):
+    nic = {"id": 42, "virtual_machine": 11, "name": "net0", "mac_address": "aa:bb:cc:dd:ee:01"}
+    context, source, _ = _stage(monkeypatch, [nic], agent=True)
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert ips == []
+
+
+async def test_multiple_nics_share_one_scoped_lookup_per_stage(monkeypatch):
+    second_mac = "aa:bb:cc:dd:ee:01"
+    rows = [
+        {"id": 42, "virtual_machine": 11, "name": "ens18", "mac_address": MAC},
+        {"id": 43, "virtual_machine": 11, "name": "ens19", "mac_address": second_mac},
+    ]
+    context, source, fetch = _stage(monkeypatch, rows)
+    source.vm_config["net1"] = f"hwaddr={second_mac},ip=192.0.2.11/24"
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["ens18", "ens19"]
+    assert fetch.await_count == 1
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert [ip["assigned_object_id"] for ip in ips] == [42, 43]
+    assert fetch.await_count == 2
+
+
+async def test_explicit_guest_slot_name_wins_over_existing_mac(monkeypatch):
+    nic = {"id": 42, "virtual_machine": 11, "name": "ens18", "mac_address": MAC}
+    context, source, fetch = _stage(monkeypatch, [nic], agent=True)
+    source.guest_agent_interfaces[0]["name"] = "net0"
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["net0"]
+    fetch.assert_not_awaited()
+
+
+async def test_distinct_slots_do_not_claim_one_interface(monkeypatch):
+    nic = {"id": 42, "virtual_machine": 11, "name": "ens18", "mac_address": MAC}
+    context, source, fetch = _stage(monkeypatch, [nic])
+    source.vm_config["net1"] = f"virtio={MAC}"
+    payloads, _ = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["net0", "net1"]
+    assert fetch.await_count <= 1
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert ips == []
+
+
+async def test_returning_agent_reuses_existing_slot_without_post(monkeypatch):
+    nic = {
+        "id": 42,
+        "virtual_machine": {"id": 11},
+        "name": "net0",
+        "mac_address": MAC,
+        "enabled": True,
+        "tags": [],
+    }
+    methods = []
+
+    async def request(method, path, *, query=None, **kwargs):
+        methods.append(method)
+        assert path == "/api/virtualization/interfaces/"
+        assert method == "GET"
+        body = {"count": 1, "next": None, "previous": None, "results": [nic]}
+        return ApiResponse(status=200, text=json.dumps(body))
+
+    context, source, _ = _stage(monkeypatch, None, agent=True)
+    context.nb = SimpleNamespace(client=SimpleNamespace(request=request))
+    monkeypatch.setattr(network, "_write_vm_interface_sidecars_for_bulk_result", AsyncMock())
+    payloads, metadata = await sync_vm._build_vm_interface_payloads(context, source)
+    _, ids = await network.bulk_reconcile_vm_interfaces(context.nb, payloads)
+    assert list(metadata) == ["11:net0"]
+    assert ids == {("net0", 11): 42}
+    assert "POST" not in methods
+
+
+@pytest.mark.parametrize("both_reported", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_exact_guest_name_reserves_id_before_mac_fallback(
+    monkeypatch, both_reported, reverse
+):
+    mac_b = "aa:bb:cc:dd:ee:01"
+    nic = {"id": 42, "name": "ens18", "virtual_machine": 11, "mac_address": mac_b}
+    context, source, _ = _stage(monkeypatch, [nic], agent=True)
+    source.vm_config["net1"] = f"virtio={mac_b},bridge=vmbr0"
+    if reverse:
+        source.vm_config = dict(reversed(source.vm_config.items()))
+    if both_reported:
+        source.guest_agent_interfaces.append(
+            {
+                "name": "ens19",
+                "mac_address": mac_b,
+                "ip_addresses": [
+                    {"ip_address": "192.0.2.11", "prefix": 24, "ip_address_type": "ipv4"}
+                ],
+            }
+        )
+
+    payloads, metadata = await sync_vm._build_vm_interface_payloads(context, source)
+    expected = {"ens18", "ens19" if both_reported else "net1"}
+    assert {row["name"] for row in payloads} == expected
+    assert len(payloads) == len(metadata) == 2
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert [(row["address"], row["assigned_object_id"]) for row in ips] == [(IP, 42)]
+
+
+async def test_repeated_guest_mac_does_not_duplicate_a_guest_interface(monkeypatch):
+    nic = {"id": 42, "name": "ens18", "virtual_machine": 11, "mac_address": MAC}
+    context, source, _ = _stage(monkeypatch, [nic], agent=True)
+    source.vm_config["net1"] = f"virtio={MAC}"
+    payloads, metadata = await sync_vm._build_vm_interface_payloads(context, source)
+    assert [row["name"] for row in payloads] == ["net0", "net1"]
+    assert len(metadata) == 2
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
+    assert ips == []

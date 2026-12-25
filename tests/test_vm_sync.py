@@ -1434,6 +1434,12 @@ def test_create_only_vm_interfaces_truncates_guest_interface_name(monkeypatch):
 
     from proxbox_api.services.sync import network as network_module
 
+    async def _empty_inventory(_nb, _path, *, query):
+        assert query["virtual_machine_id"] == 55
+        return []
+
+    monkeypatch.setattr("proxbox_api.netbox_rest.rest_list_async", _empty_inventory)
+
     def _capture_warning(message, *args, **_kwargs):
         warning_messages.append(message % args if args else message)
 
