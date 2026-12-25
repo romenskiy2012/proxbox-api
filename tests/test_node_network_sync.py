@@ -803,3 +803,49 @@ def test_topology_patch_keeps_vlan_fields_only_when_not_failed():
     preserved = network._node_interface_topology_patch(*args, vlan_failed=frozenset({"v.5"}))
     assert "mode" not in preserved and "tagged_vlans" not in preserved
     assert preserved["parent"] == 2
+
+
+@pytest.mark.parametrize("topology", [False, True])
+@pytest.mark.parametrize("source_type", ["eth", "OVSPort", None])
+@pytest.mark.parametrize("existing", [True, False])
+async def test_physical_type_fallback_is_create_only(topology, source_type, existing):
+    """Exercise the real REST diff, including updates to unrelated fields."""
+    writes = []
+    row = {
+        "id": 81,
+        "device": 5,
+        "name": "nic0",
+        "status": "active",
+        "enabled": False,
+        "type": {"value": "2.5gbase-t"},
+        "tags": [],
+    }
+
+    async def request(method, path, *, query=None, payload=None, expect_json=True):
+        assert path.startswith("/api/dcim/interfaces/")
+        if method == "GET":
+            rows = [row] if existing else []
+            body = {"count": len(rows), "next": None, "previous": None, "results": rows}
+            return ApiResponse(status=200, text=json.dumps(body))
+        writes.append((method, dict(payload)))
+        body = {**row, **payload}
+        return ApiResponse(status=201 if method == "POST" else 200, text=json.dumps(body))
+
+    session = SimpleNamespace(client=SimpleNamespace(request=request))
+    device = {"id": 5, "name": "pve-a"}
+    entry = {"iface": "nic0", "type": source_type, "active": 1}
+    if topology:
+        await network._reconcile_node_interface_scalar(
+            session, device=device, entry=entry, tag_refs=[]
+        )
+    else:
+        await network.sync_node_interface_and_ip(session, device, "nic0", entry, [])
+
+    if existing:
+        expected = [("PATCH", {"enabled": True})] if topology else []
+        assert writes == expected
+    else:
+        assert len(writes) == 1
+        method, payload = writes[0]
+        assert method == "POST"
+        assert payload["type"] == "other"

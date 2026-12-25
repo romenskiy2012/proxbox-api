@@ -163,6 +163,15 @@ async def _reconcile_node_interface_with_type_guard(
         interface_name=interface_name,
         proxmox_type=proxmox_type,
     )
+    # Proxmox reports "eth" without the physical medium or speed. NetBox needs
+    # a type on create, but the fallback must never erase a known type on PATCH.
+    if desired == NetBoxInterfaceType.other.value:
+        allowed = (
+            NetBoxInterfaceSyncState.model_fields.keys()
+            if patchable_fields is None
+            else patchable_fields
+        )
+        patchable_fields = allowed - {"type"}
     desired_payload = {**payload, "type": desired}
     try:
         return await _call_node_interface_reconcile(
