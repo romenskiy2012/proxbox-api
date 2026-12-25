@@ -6500,15 +6500,26 @@ def _staged_vm_nics(
             name = _staged_vm_interface_name(config_name, source.vm_name, guest, legacy_names)
             nics.append(_StagedVMNIC(slot, config, mac, guest, name))
 
-    # A shared MAC or a truncated guest name can map two slots to one name.
-    # Do not publish the same guest addresses for both slots.
-    names = Counter(nic.name for nic in nics)
-    slots = {nic.slot for nic in nics}
+    _resolve_staged_nic_collisions(nics)
+    return nics
+
+
+def _resolve_staged_nic_collisions(nics: list[_StagedVMNIC]) -> None:
+    """Only duplicate final names force a fallback, even when guests swap slot names."""
+    by_name: dict[str, list[_StagedVMNIC]] = {}
     for nic in nics:
-        if names[nic.name] > 1 or (nic.name in slots and nic.name != nic.slot):
+        by_name.setdefault(nic.name, []).append(nic)
+
+    # Falling back to a slot can displace another NIC. Follow only those
+    # collisions and consume each original name once, independent of input order.
+    conflicts = [name for name, group in by_name.items() if len(group) > 1]
+    while conflicts:
+        name = conflicts.pop()
+        for nic in by_name.pop(name, []):
             nic.name = nic.slot
             nic.guest = None
-    return nics
+            if nic.slot in by_name:
+                conflicts.append(nic.slot)
 
 
 def _bind_staged_vm_nics(nics: list[_StagedVMNIC], index: _VMInterfaceIndex) -> None:

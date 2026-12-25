@@ -276,3 +276,62 @@ async def test_repeated_guest_mac_does_not_duplicate_a_guest_interface(monkeypat
     assert len(metadata) == 2
     ips, _, _ = await sync_vm._collect_vm_ip_networks(context, source)
     assert ips == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "vm_type,strategy",
+    [("lxc", "guest_os_model"), ("lxc", "legacy_rename"), ("qemu", "legacy_rename")],
+)
+async def test_crossed_names_keep_mac_and_ip_on_the_same_interface(
+    monkeypatch, vm_type, strategy, reverse
+):
+    # The slot is a Proxmox configuration key. Both final interface names are unique.
+    rows = [
+        {"id": 42, "virtual_machine": 11, "name": "net1", "mac_address": MAC},
+        {"id": 43, "virtual_machine": 11, "name": "net0", "mac_address": "aa:bb:cc:dd:ee:01"},
+    ]
+    ctx, source, _ = _stage(monkeypatch, rows, strategy=strategy)
+    source.vm_config = {}
+    for number, row in enumerate(rows):
+        ip = f"192.0.2.{10 + number}"
+        name, mac = row["name"], row["mac_address"]
+        if vm_type == "lxc":
+            config = f"name={name},hwaddr={mac},bridge=vmbr0,ip={ip}/24"
+        else:
+            config = f"virtio={mac},bridge=vmbr0"
+            source.guest_agent_interfaces.append(
+                {
+                    "name": name,
+                    "mac_address": mac,
+                    "ip_addresses": [{"ip_address": ip, "prefix": 24, "ip_address_type": "ipv4"}],
+                }
+            )
+        source.vm_config[f"net{number}"] = config
+    source.guest_by_name = {g["name"]: g for g in source.guest_agent_interfaces}
+    source.guest_by_mac = sync_vm.build_guest_mac_index(source.guest_agent_interfaces)
+
+    if reverse:
+        source.vm_config = dict(reversed(source.vm_config.items()))
+
+    payloads, metadata = await sync_vm._build_vm_interface_payloads(ctx, source)
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(ctx, source)
+    owners = {item["address"]: item["assigned_object_id"] for item in ips}
+    assert len(ips) == 2
+    assert owners == {"192.0.2.10/24": 42, "192.0.2.11/24": 43}
+    assert len(payloads) == len(metadata) == 2
+    for row in rows:
+        assert metadata[f"11:{row['name']}"]["mac_address"] == row["mac_address"]
+
+
+async def test_fallback_chain_keeps_slot_names_unique(monkeypatch):
+    context, source, _ = _stage(monkeypatch, [])
+    source.vm_config = {
+        "net0": "name=net1",
+        "net1": "name=net2",
+        "net2": "name=duplicate",
+        "net3": "name=duplicate",
+    }
+    payloads, metadata = await sync_vm._build_vm_interface_payloads(context, source)
+    assert {row["name"] for row in payloads} == set(source.vm_config)
+    assert len(metadata) == 4
