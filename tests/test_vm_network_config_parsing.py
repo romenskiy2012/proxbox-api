@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
 from proxbox_api.routes.virtualization.virtual_machines.sync_vm import _parse_vm_networks
 from proxbox_api.schemas.virtualization import VMConfig
 from proxbox_api.services.sync.individual.helpers import extract_net_interface_config
@@ -23,7 +27,7 @@ SPARSE_QEMU_CONFIG: dict[str, object] = {
 }
 
 
-def _network_keys(networks: list[dict[str, object]]) -> list[str]:
+def _network_keys(networks: Iterable[Mapping[str, object]]) -> list[str]:
     return [next(iter(network.keys())) for network in networks]
 
 
@@ -58,4 +62,50 @@ def test_vm_config_schema_networks_accept_sparse_qemu_net_keys():
     )
 
     assert _network_keys(config.networks) == ["net1", "net2", "net10"]
-    assert config.networks[0]["net1"]["bridge"] == "vmbr240"
+    net1 = config.networks[0]["net1"]
+    assert isinstance(net1, dict)
+    assert net1["bridge"] == "vmbr240"
+
+
+def test_model_mac_fallback_preserves_explicit_addresses_and_ignores_non_macs():
+    mac = "BC:24:11:EC:FA:57"
+    other = "BC:24:11:EC:FA:58"
+    config: dict[str, object] = {
+        "net0": f"e1000={mac},bridge=vmbr0",
+        "net1": f"vmxnet3={mac},hwaddr={other}",
+        "net2": "rtl8139=invalid",
+        "net3": f"virtio={other},e1000e={mac}",
+    }
+    expected = {
+        "net0": {"e1000": mac, "hwaddr": mac, "bridge": "vmbr0"},
+        "net1": {"vmxnet3": mac, "hwaddr": other},
+        "net2": {"rtl8139": "invalid"},
+        "net3": {"virtio": other, "e1000e": mac},
+    }
+    assert extract_net_interface_config(config) == expected
+    assert _parse_vm_networks(config) == [{key: value} for key, value in expected.items()]
+
+
+def test_qemu_macaddr_and_model_aliases_reach_both_sync_paths():
+    """Catch new QEMU NIC models when the bundled Proxmox schemas change."""
+    root = Path(__file__).resolve().parents[1] / "proxbox_api/generated/proxmox"
+    models = set()
+    for path in root.glob("*/raw_capture.json"):
+        endpoints = json.loads(path.read_bytes())["merged_endpoints"]
+        create = endpoints["/nodes/{node}/qemu"]["methods"]["POST"]
+        net = create["parameters"]["properties"]["net[n]"]["format"]
+        models.update(net["model"]["enum"])
+    assert "virtio" in models
+
+    mac = "BC:24:11:EC:FA:57"
+    for model in sorted(models):
+        config: dict[str, object] = {
+            "net0": f"{model}={mac}",
+            "net1": f"model={model},macaddr={mac}",
+        }
+        expected = {
+            "net0": {model: mac} if model == "virtio" else {model: mac, "hwaddr": mac},
+            "net1": {"model": model, "macaddr": mac, "hwaddr": mac},
+        }
+        assert extract_net_interface_config(config) == expected
+        assert _parse_vm_networks(config) == [{key: value} for key, value in expected.items()]

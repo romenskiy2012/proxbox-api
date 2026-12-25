@@ -477,6 +477,13 @@ def test_vm_sync_legacy_rename_uses_guest_agent_interface_name(monkeypatch):
         interface_payloads=interface_payloads,
     )
 
+    async def _empty_inventory(_nb, path, *, query):
+        assert path == "/api/virtualization/interfaces/"
+        assert query["virtual_machine_id"] == 55
+        return []
+
+    monkeypatch.setattr("proxbox_api.netbox_rest.rest_list_async", _empty_inventory)
+
     async def _fake_guest_ifaces_no_ip(*args, **kwargs):
         return GuestAgentFetchResult(
             interfaces=[{"name": "ens18", "mac_address": "AA:BB:CC:DD:EE:FF", "ip_addresses": []}],

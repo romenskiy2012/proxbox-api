@@ -6,6 +6,7 @@ import inspect
 import resource as process_resource
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -98,6 +99,7 @@ from proxbox_api.services.sync.guest_vm_interface import (
     warn_legacy_vm_interface_strategy,
 )
 from proxbox_api.services.sync.ip_ownership import _host_address, is_global_ip, is_shared_ip
+from proxbox_api.services.sync.mac_address import normalize_mac
 from proxbox_api.services.sync.network import (
     _resolve_vm_interface_identity,
     normalize_vm_interface_name,
@@ -227,6 +229,7 @@ from proxbox_api.session.proxmox import ProxmoxSessionsDep
 from proxbox_api.session.proxmox_providers import load_configured_proxmox_endpoint_ids
 from proxbox_api.utils import return_status_html
 from proxbox_api.utils.streaming import WebSocketSSEBridge, sse_event
+from proxbox_api.utils.type_guards import is_valid_mac
 
 _BoundedInput = TypeVar("_BoundedInput")
 _BoundedResult = TypeVar("_BoundedResult")
@@ -4581,10 +4584,6 @@ async def _vm_task_interface_kwargs(
     now: datetime,
     guest_interfaces: list[dict],
 ) -> list[dict]:
-    guest_by_name = {
-        str(interface.get("name", "")).strip().lower(): interface for interface in guest_interfaces
-    }
-    guest_by_mac = build_guest_mac_index(guest_interfaces)
     dns_name = await _resolve_vm_dns_name(
         proxmox_session=next(
             (
@@ -4599,71 +4598,38 @@ async def _vm_task_interface_kwargs(
         vm_type=resource.get("type", "unknown"),
         vm_config=vm_config,
     )
-    kwargs_list: list[dict] = []
-    for network in _parse_vm_networks(vm_config):
-        for interface_name, value in network.items():
-            kwargs_list.append(
-                _one_vm_task_interface_kwargs(
-                    context,
-                    virtual_machine=virtual_machine,
-                    interface_name=interface_name,
-                    value=value,
-                    guest_by_name=guest_by_name,
-                    guest_by_mac=guest_by_mac,
-                    device=device,
-                    now=now,
-                    dns_name=dns_name,
-                )
-            )
-    return kwargs_list
-
-
-def _one_vm_task_interface_kwargs(
-    context: _VMCreateContext,
-    *,
-    virtual_machine: dict,
-    interface_name: str,
-    value: dict,
-    guest_by_name: dict[str, dict],
-    guest_by_mac: dict,
-    device: object,
-    now: datetime,
-    dns_name: str | None,
-) -> dict:
-    config_name = str(value.get("name", interface_name)).strip() or interface_name
-    interface_mac = value.get("virtio", value.get("hwaddr", None))
-    guest_interface = (
-        merged_guest_iface_from_mac_index(guest_by_mac, interface_mac) if interface_mac else None
+    source = _VMIPAddressSource(
+        vm_name=str(virtual_machine.get("name") or ""),
+        netbox_vm=virtual_machine,
+        vm_config=vm_config,
+        guest_agent_interfaces=guest_interfaces,
+        vm_dns_name=dns_name,
     )
-    if guest_interface is None:
-        guest_interface = guest_by_name.get(config_name.lower())
-    resolved_name = config_name
-    if (
-        should_use_guest_agent_core_interface_name(
-            context.use_guest_agent_interface_name,
-            context.normalized_interface_strategy,
-        )
-        and guest_interface
-    ):
-        resolved_name = str(guest_interface.get("name") or "").strip() or resolved_name
-    return {
-        "nb": context.nb,
-        "virtual_machine": virtual_machine,
-        "interface_name": resolved_name,
-        "interface_config": value,
-        "guest_iface": guest_interface,
-        "tag_refs": context.tag_refs,
-        "use_guest_agent_interface_name": context.use_guest_agent_interface_name,
-        "ignore_ipv6_link_local_addresses": context.ignore_ipv6_link_local_addresses,
-        "primary_ip_preference": context.primary_ip_preference,
-        "now": now,
-        "device": device,
-        "overwrite_flags": context.overwrite_flags,
-        "dns_name": dns_name,
-        "create_ip": context.assign_vm_interface_ips,
-        "sync_mac": context.sync_vm_interface_macs,
-        "vm_interface_sync_strategy": context.normalized_interface_strategy,
-    }
+    nics = await _plan_staged_vm_nics(context, source, require_ids=False)
+    return [
+        {
+            "nb": context.nb,
+            "virtual_machine": virtual_machine,
+            "interface_name": nic.name,
+            "interface_config": nic.config,
+            "guest_iface": nic.guest,
+            "tag_refs": context.tag_refs,
+            # Keep the planned alias. With no config MAC the write helper may
+            # still need to take the MAC from the named guest interface.
+            "use_guest_agent_interface_name": context.use_guest_agent_interface_name
+            and not nic.mac,
+            "ignore_ipv6_link_local_addresses": context.ignore_ipv6_link_local_addresses,
+            "primary_ip_preference": context.primary_ip_preference,
+            "now": now,
+            "device": device,
+            "overwrite_flags": context.overwrite_flags,
+            "dns_name": dns_name,
+            "create_ip": context.assign_vm_interface_ips,
+            "sync_mac": context.sync_vm_interface_macs,
+            "vm_interface_sync_strategy": context.normalized_interface_strategy,
+        }
+        for nic in nics
+    ]
 
 
 async def _create_vm_interface_with_retry(
@@ -5738,54 +5704,22 @@ async def _build_vm_interface_payloads(
     context: _VMInterfaceSyncContext,
     source: _VMInterfaceSource,
 ) -> tuple[list[dict], dict[str, dict]]:
-    guest_by_name = {
-        str(interface.get("name", "")).strip().lower(): interface
-        for interface in source.guest_agent_interfaces
-    }
-    guest_by_mac = build_guest_mac_index(source.guest_agent_interfaces)
     interface_payloads: list[dict] = []
     interface_info: dict[str, dict] = {}
-
-    for network in _parse_vm_networks(source.vm_config):
-        for interface_name, config_dict in network.items():
-            config_name = str(config_dict.get("name", interface_name)).strip() or interface_name
-            interface_mac = config_dict.get("virtio") or config_dict.get("hwaddr")
-            guest_iface = (
-                merged_guest_iface_from_mac_index(guest_by_mac, interface_mac)
-                if interface_mac
-                else None
+    for nic in await _plan_staged_vm_nics(context, source, require_ids=False):
+        await _emit_vm_interface_start(context, nic.name, source.vm_name)
+        try:
+            payload, info = _vm_interface_metadata(
+                context,
+                source,
+                resolved_name=nic.name,
+                config_dict=nic.config,
+                guest_iface=nic.guest,
             )
-            if guest_iface is None:
-                guest_iface = guest_by_name.get(config_name.lower())
-            resolved_name = config_name
-            if (
-                should_use_guest_agent_core_interface_name(
-                    context.use_guest_agent_interface_name,
-                    context.normalized_interface_strategy,
-                )
-                and guest_iface
-            ):
-                resolved_name = str(guest_iface.get("name") or "").strip() or resolved_name
-            resolved_name = normalize_vm_interface_name(
-                resolved_name,
-                fallback=config_name,
-                vm_name=source.vm_name,
-            )
-            await _emit_vm_interface_start(context, resolved_name, source.vm_name)
-            try:
-                payload, info = _vm_interface_metadata(
-                    context,
-                    source,
-                    resolved_name=resolved_name,
-                    config_dict=config_dict,
-                    guest_iface=guest_iface,
-                )
-                interface_info[f"{source.netbox_vm.get('id')}:{resolved_name}"] = info
-                interface_payloads.append(payload)
-            except Exception as exc:
-                await _report_vm_interface_collection_error(
-                    context, source.vm_name, resolved_name, exc
-                )
+            interface_info[f"{source.netbox_vm.get('id')}:{nic.name}"] = info
+            interface_payloads.append(payload)
+        except Exception as exc:
+            await _report_vm_interface_collection_error(context, source.vm_name, nic.name, exc)
     return interface_payloads, interface_info
 
 
@@ -6382,8 +6316,6 @@ class _VMIPAddressSource:
     netbox_vm: dict
     vm_config: dict[str, object]
     guest_agent_interfaces: list[dict[str, object]]
-    guest_by_name: dict[str, dict[str, object]]
-    guest_by_mac: dict
     vm_dns_name: str | None
 
 
@@ -6474,11 +6406,6 @@ async def _resolve_vm_ip_source(
         vm_config,
         resource_status=resource.get("status"),
     )
-    guest_by_name = {
-        str(interface.get("name", "")).strip().lower(): interface
-        for interface in guest_agent_interfaces
-    }
-    guest_by_mac = build_guest_mac_index(guest_agent_interfaces)
     vm_dns_name = await _resolve_vm_dns_name(
         proxmox_session=proxmox_session,
         node=resource_node or None,
@@ -6491,32 +6418,220 @@ async def _resolve_vm_ip_source(
         netbox_vm=netbox_vm,
         vm_config=vm_config,
         guest_agent_interfaces=guest_agent_interfaces,
-        guest_by_name=guest_by_name,
-        guest_by_mac=guest_by_mac,
         vm_dns_name=vm_dns_name,
     )
 
 
-async def _load_vm_ip_interface_ids(
-    context: _VMIPAddressSyncContext,
+@dataclass(slots=True)
+class _VMInterfaceIndex:
+    ids: dict[str, int] = field(default_factory=dict)
+    macs: dict[str, str] = field(default_factory=dict)
+    unique_names: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _StagedVMNIC:
+    slot: str
+    config: dict[str, str]
+    mac: object
+    guest: dict[str, object] | None
+    name: str
+    interface_id: int | None = None
+
+    @property
+    def allow_fallback(self) -> bool:
+        # A guest explicitly naming its own slot is authoritative.
+        guest_name = str((self.guest or {}).get("name") or "").strip()
+        if not self.mac:
+            return False
+        return guest_name != self.slot if guest_name else self.name == self.slot
+
+
+def _staged_vm_nics(
+    source: _VMInterfaceSource | _VMIPAddressSource,
+    networks: list[dict[str, dict[str, str]]],
+    legacy_names: bool,
+) -> list[_StagedVMNIC]:
+    guest_by_name = {
+        str(interface.get("name", "")).strip().lower(): interface
+        for interface in source.guest_agent_interfaces
+    }
+    guest_by_mac = build_guest_mac_index(source.guest_agent_interfaces)
+    nics = []
+    for network in networks:
+        for slot, config in network.items():
+            config_name = str(config.get("name", slot)).strip() or slot
+            mac, guest = _match_vm_guest_interface(config_name, config, guest_by_name, guest_by_mac)
+            name = _staged_vm_interface_name(config_name, source.vm_name, guest, legacy_names)
+            nics.append(_StagedVMNIC(slot, config, mac, guest, name))
+
+    return nics
+
+
+def _resolve_staged_nic_collisions(
+    nics: list[_StagedVMNIC], index: _VMInterfaceIndex | None
+) -> None:
+    """Only duplicate final names force a fallback, even when guests swap slot names."""
+    by_name: dict[str, list[_StagedVMNIC]] = {}
+    for nic in nics:
+        by_name.setdefault(nic.name, []).append(nic)
+
+    # Falling back to a slot can displace another NIC. Follow only those
+    # collisions and consume each original name once, independent of input order.
+    conflicts = [name for name, group in by_name.items() if len(group) > 1]
+    if not conflicts:
+        return
+    while conflicts:
+        name = conflicts.pop()
+        for nic in by_name.pop(name, []):
+            nic.name = nic.slot
+            # A partially reported guest can also collide with a silent NIC
+            # when NetBox still uses slot names. Keep only a proven MAC owner.
+            mac = normalize_mac(nic.mac)
+            if not (index and mac and index.unique_names.get(mac) == nic.slot):
+                nic.guest = None
+            if nic.slot in by_name:
+                conflicts.append(nic.slot)
+
+    if index is not None:
+        # Falling back to slots can release a previously reserved name.
+        # Restore the newly silent NICs together before binding interface IDs.
+        _restore_silent_nic_names(nics, index)
+
+
+def _restore_silent_nic_names(nics: list[_StagedVMNIC], index: _VMInterfaceIndex) -> None:
+    """A synthetic slot is weaker evidence than a unique, previously observed MAC."""
+    moves: dict[str, _StagedVMNIC] = {}
+    reserved: list[str] = []
+    for nic in nics:
+        mac = normalize_mac(nic.mac)
+        target = index.unique_names.get(mac)
+        if (
+            target
+            and target != nic.slot
+            and nic.name == nic.slot
+            and not nic.config.get("name")
+            and not nic.guest
+            and (nic.slot not in index.ids or nic.slot in index.macs)
+        ):
+            moves[target] = nic
+        else:
+            reserved.append(nic.name)
+
+    # Reject moves into occupied names, propagating back along a chain.
+    # Closed permutations remain valid and must be applied together.
+    while reserved:
+        blocked = moves.pop(reserved.pop(), None)
+        if blocked is not None:
+            reserved.append(blocked.name)
+    for name, nic in moves.items():
+        nic.name = name
+
+
+def _bind_staged_vm_nics(nics: list[_StagedVMNIC], index: _VMInterfaceIndex) -> None:
+    """Reserve explicit names and restored identities before trying aliases."""
+    claimed: set[int] = set()
+    for nic in nics:
+        exact = index.ids.get(nic.name)
+        if exact is not None and exact not in claimed:
+            claimed.add(exact)
+            nic.interface_id = exact
+
+    for nic in nics:
+        if nic.name in index.ids or not nic.allow_fallback:
+            continue
+        key = normalize_mac(nic.mac)
+        aliases = (normalize_vm_interface_name(nic.config.get("name") or nic.slot), nic.slot)
+        for candidate in (*aliases, index.unique_names.get(key)):
+            if not candidate or index.macs.get(candidate) != key:
+                continue
+            interface_id = index.ids[candidate]
+            if interface_id not in claimed:
+                nic.name = candidate
+                nic.interface_id = interface_id
+                claimed.add(interface_id)
+                break
+
+
+async def _plan_staged_vm_nics(
+    context: _VMCreateContext | _VMInterfaceSyncContext | _VMIPAddressSyncContext,
+    source: _VMInterfaceSource | _VMIPAddressSource,
+    *,
+    require_ids: bool,
+) -> list[_StagedVMNIC]:
+    """Use one VM-scoped plan for both interface reconciliation and IP assignment."""
+    networks = _parse_vm_networks(source.vm_config)
+    legacy = should_use_guest_agent_core_interface_name(
+        context.use_guest_agent_interface_name, context.normalized_interface_strategy
+    )
+    nics = _staged_vm_nics(source, networks, legacy)
+    index = None
+    if require_ids or (legacy and any(nic.allow_fallback for nic in nics)):
+        index = await _load_vm_interface_index(context, source.netbox_vm, networks)
+        if legacy:
+            # A missing guest can temporarily borrow a slot name already reported
+            # by a different MAC. Restore its known identity before dropping duplicates.
+            _restore_silent_nic_names(nics, index)
+    _resolve_staged_nic_collisions(nics, index if legacy else None)
+    if index is not None:
+        if legacy:
+            _bind_staged_vm_nics(nics, index)
+        else:
+            for nic in nics:
+                nic.interface_id = index.ids.get(nic.name)
+    return nics
+
+
+def _unique_vm_nic_names(
+    networks: list[dict[str, dict[str, str]]], macs: dict[str, str]
+) -> dict[str, str]:
+    """Only reuse a MAC that identifies one config NIC and one NetBox interface."""
+    configured = Counter()
+    for network in networks:
+        for config in network.values():
+            configured[normalize_mac(config.get("virtio") or config.get("hwaddr"))] += 1
+    existing = Counter(macs.values())
+    return {mac: name for name, mac in macs.items() if configured[mac] == existing[mac] == 1}
+
+
+async def _load_vm_interface_index(
+    context: _VMCreateContext | _VMInterfaceSyncContext | _VMIPAddressSyncContext,
     netbox_vm: dict,
-) -> dict[str, object]:
+    networks: list[dict[str, dict[str, str]]],
+) -> _VMInterfaceIndex:
     from proxbox_api.netbox_rest import rest_list_async
 
+    index = _VMInterfaceIndex()
+    vm_id = _relation_id(netbox_vm.get("id"))
+    if not vm_id:
+        return index
     vm_interfaces = await rest_list_async(
         context.nb,
         "/api/virtualization/interfaces/",
-        query={"virtual_machine_id": netbox_vm.get("id"), "limit": 500},
+        query={"virtual_machine_id": vm_id, "limit": 500},
     )
-    interface_name_to_id = {}
     for interface in vm_interfaces or []:
+        owner = interface.get("virtual_machine")
+        if owner is not None and _relation_id(owner) != vm_id:
+            continue
         raw_name = str(interface.get("name") or "").strip()
-        normalized_name = normalize_vm_interface_name(raw_name)
-        interface_name_to_id[normalized_name] = interface.get("id")
-    return interface_name_to_id
+        interface_id = _relation_id(interface.get("id"))
+        if not raw_name or not interface_id:
+            continue
+        name = normalize_vm_interface_name(raw_name)
+        index.ids[name] = interface_id
+        primary = interface.get("primary_mac_address")
+        mac = normalize_mac(
+            interface.get("mac_address")
+            or (primary.get("mac_address") if isinstance(primary, dict) else None)
+        )
+        if mac and is_valid_mac(mac):
+            index.macs[name] = mac
+    index.unique_names = _unique_vm_nic_names(networks, index.macs)
+    return index
 
 
-def _match_vm_ip_guest_interface(
+def _match_vm_guest_interface(
     config_interface_name: str,
     config_dict: dict,
     guest_by_name: dict[str, dict[str, object]],
@@ -6528,34 +6643,19 @@ def _match_vm_ip_guest_interface(
     )
     if guest_iface is None:
         guest_iface = guest_by_name.get(config_interface_name.lower())
+        configured = normalize_mac(interface_mac)
+        reported = normalize_mac((guest_iface or {}).get("mac_address"))
+        if configured and reported and configured != reported:
+            # Reusing a different NIC's IPs would also schedule stale-IP removal.
+            return interface_mac, None
     return interface_mac, guest_iface
 
 
-def _resolve_vm_ip_interface_name(
-    context: _VMIPAddressSyncContext,
-    source: _VMIPAddressSource,
-    *,
-    iface_name: str,
-    config_dict: dict,
-    guest_iface: dict[str, object] | None,
+def _staged_vm_interface_name(
+    config_name: str, vm_name: str, guest_iface: dict[str, object] | None, legacy_names: bool
 ) -> str:
-    config_interface_name = str(config_dict.get("name", iface_name)).strip() or iface_name
-    resolved_name = config_interface_name
-    if (
-        should_use_guest_agent_core_interface_name(
-            context.use_guest_agent_interface_name,
-            context.normalized_interface_strategy,
-        )
-        and guest_iface
-    ):
-        guest_name = str(guest_iface.get("name") or "").strip()
-        if guest_name:
-            resolved_name = guest_name
-    return normalize_vm_interface_name(
-        resolved_name,
-        fallback=config_interface_name,
-        vm_name=source.vm_name,
-    )
+    name = guest_iface.get("name") if legacy_names and guest_iface else config_name
+    return normalize_vm_interface_name(name, fallback=config_name, vm_name=vm_name)
 
 
 async def _emit_vm_ip_start(
@@ -6806,52 +6906,34 @@ async def _collect_vm_ip_networks(
     context: _VMIPAddressSyncContext,
     source: _VMIPAddressSource,
 ) -> tuple[list[dict], list[dict], dict]:
-    vm_networks = _parse_vm_networks(source.vm_config)
-    interface_name_to_id = await _load_vm_ip_interface_ids(context, source.netbox_vm)
     ip_payloads: list[dict] = []
     first_ips: list[dict] = []
     ip_info: dict = {}
     missing_interface_count = 0
 
-    for network in vm_networks:
-        for iface_name, config_dict in network.items():
-            config_interface_name = str(config_dict.get("name", iface_name)).strip() or iface_name
-            interface_mac, guest_iface = _match_vm_ip_guest_interface(
-                config_interface_name,
-                config_dict,
-                source.guest_by_name,
-                source.guest_by_mac,
+    for nic in await _plan_staged_vm_nics(context, source, require_ids=True):
+        if not nic.interface_id:
+            missing_interface_count += 1
+            logger.warning(
+                "Skipping IP sync for interface %s on VM %s: interface "
+                "not found in NetBox (run the VM interface sync first)",
+                nic.name,
+                source.vm_name,
             )
-            resolved_name = _resolve_vm_ip_interface_name(
-                context,
-                source,
-                iface_name=iface_name,
-                config_dict=config_dict,
-                guest_iface=guest_iface,
-            )
-            interface_id = interface_name_to_id.get(resolved_name)
-            if not interface_id:
-                missing_interface_count += 1
-                logger.warning(
-                    "Skipping IP sync for interface %s on VM %s: interface "
-                    "not found in NetBox (run the VM interface sync first)",
-                    resolved_name,
-                    source.vm_name,
-                )
-                continue
-            await _emit_vm_ip_start(context, source, resolved_name)
-            await _collect_vm_ip_for_interface(
-                context,
-                source,
-                resolved_name=resolved_name,
-                interface_id=interface_id,
-                interface_mac=interface_mac,
-                config_dict=config_dict,
-                guest_iface=guest_iface,
-                ip_payloads=ip_payloads,
-                first_ips=first_ips,
-                ip_info=ip_info,
-            )
+            continue
+        await _emit_vm_ip_start(context, source, nic.name)
+        await _collect_vm_ip_for_interface(
+            context,
+            source,
+            resolved_name=nic.name,
+            interface_id=nic.interface_id,
+            interface_mac=nic.mac,
+            config_dict=nic.config,
+            guest_iface=nic.guest,
+            ip_payloads=ip_payloads,
+            first_ips=first_ips,
+            ip_info=ip_info,
+        )
 
     await _emit_missing_vm_ip_interfaces(context, source, missing_interface_count)
     return ip_payloads, first_ips, ip_info
