@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from proxbox_api.services.sync.backup_routines import (
     _mark_stale_routines,
+    _RoutineInventory,
     sync_all_backup_routines,
 )
 from proxbox_api.services.sync.replications import (
@@ -173,7 +174,8 @@ def test_mark_stale_backup_routines_marks_only_non_synced_active_records(monkeyp
         def serialize(self):
             return self._payload
 
-    async def _fake_list_paginated(_nb, _path, **_kwargs):
+    async def _fake_list_paginated(_nb, _path, **kwargs):
+        captured["query"] = kwargs["base_query"]
         return [
             _Record(
                 {
@@ -199,6 +201,12 @@ def test_mark_stale_backup_routines_marks_only_non_synced_active_records(monkeyp
                     "status": {"value": "stale"},
                 }
             ),
+            # A server ignoring filters must not expand the scope of the PATCH.
+            _Record({"id": 4, "endpoint": 16, "job_id": "unrelated", "status": "active"}),
+            _Record({"id": 5, "endpoint": 9, "job_id": "unknown"}),
+            _Record({"id": 6, "endpoint": 9, "status": "active"}),
+            _Record({"id": 7, "job_id": "orphan", "status": "active"}),
+            _Record({"id": 8, "endpoint": 9, "job_id": " ", "status": "active"}),
         ]
 
     async def _fake_bulk_patch(_nb, _path, updates, **_kwargs):
@@ -216,11 +224,12 @@ def test_mark_stale_backup_routines_marks_only_non_synced_active_records(monkeyp
     stale = asyncio.run(
         _mark_stale_routines(
             object(),
-            synced_payloads=[{"endpoint": 9, "job_id": "job-1"}],
+            _RoutineInventory(9, [{"endpoint": 9, "job_id": "job-1"}]),
         )
     )
 
     assert stale == 1
+    assert captured["query"] == {"endpoint": 9, "status": "active"}
     assert captured["updates"] == [{"id": 2, "status": "stale"}]
 
 
@@ -236,12 +245,12 @@ def test_sync_all_backup_routines_reports_reconcile_and_stale_counts(monkeypatch
         captured["payloads"] = list(payloads)
         return SimpleNamespace(created=1, updated=2, unchanged=0, failed=0, records=[])
 
-    async def _fake_mark_stale(_nb, synced_payloads):
-        captured["stale_payloads"] = synced_payloads
+    async def _fake_mark_stale(_nb, inventory):
+        captured["stale_payloads"] = inventory.payloads
         return 5
 
     monkeypatch.setattr(
-        "proxbox_api.services.sync.backup_routines._get_netbox_endpoint_id",
+        "proxbox_api.services.sync.backup_routines.resolve_plugin_endpoint_id",
         _fake_get_endpoint_id,
     )
     monkeypatch.setattr(

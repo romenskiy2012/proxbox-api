@@ -10,10 +10,10 @@ from proxbox_api.services.sync.backup_routines import (
     _coerce_kv_string,
     _extract_choice_value,
     _extract_fk_id,
-    _get_netbox_endpoint_id,
     _parse_retention,
     _parse_vmid_selection,
 )
+from proxbox_api.services.sync.cluster_links import resolve_plugin_endpoint_id
 from proxbox_api.services.sync.individual.base import BaseIndividualSyncService
 
 
@@ -68,16 +68,17 @@ async def sync_backup_routine_individual(
         "proxmox_last_updated": now.isoformat(),
     }
 
-    netbox_endpoint_id = await _get_netbox_endpoint_id(nb, px)
-    if netbox_endpoint_id is None:
+    try:
+        netbox_endpoint_id = await resolve_plugin_endpoint_id(nb, px)
+    except Exception:
         return {
             "object_type": "backup_routine",
             "action": "error",
             "proxmox_resource": proxmox_resource,
             "netbox_object": None,
-            "dry_run": False,
+            "dry_run": dry_run,
             "dependencies_synced": [],
-            "error": f"No matching ProxmoxEndpoint for Proxmox session '{getattr(px, 'name', 'unknown')}'",
+            "error": f"Could not verify ProxmoxEndpoint for Proxmox session '{getattr(px, 'name', 'unknown')}'",
         }
 
     if dry_run:

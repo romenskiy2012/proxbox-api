@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from proxbox_api.logger import logger
@@ -14,6 +16,7 @@ from proxbox_api.netbox_rest import (
 )
 from proxbox_api.proxmox_async import resolve_async
 from proxbox_api.services.sync._helpers import _extract_choice_value, _extract_fk_id
+from proxbox_api.services.sync.cluster_links import resolve_plugin_endpoint_id
 from proxbox_api.session.proxmox import ProxmoxSessionsDep
 
 if TYPE_CHECKING:
@@ -191,32 +194,43 @@ async def _get_netbox_endpoint_id(nb, px) -> int | None:
     return None
 
 
-async def _fetch_session_payloads(px, nb, results: dict) -> list[dict]:  # noqa: C901
-    """Fetch backup routine payloads for a single Proxmox session."""
+@dataclass
+class _RoutineInventory:
+    endpoint_id: int
+    payloads: list[dict]
+    errors: int = 0
+
+
+async def _fetch_session_payloads(px, nb) -> _RoutineInventory:
+    """Keep the endpoint even for empty inventories, and distinguish failed reads."""
+    # A display name cannot establish ownership, even for an empty inventory.
+    netbox_endpoint_id = await resolve_plugin_endpoint_id(nb, px)
+
+    inventory = _RoutineInventory(netbox_endpoint_id, [])
     try:
         backup_jobs = await resolve_async(px.session.cluster.backup.get())
-    except Exception as e:
-        logger.warning("Error fetching backup routines for %s: %s", px.name, e)
-        return []
+        if not isinstance(backup_jobs, list):
+            raise ValueError("Expected a list of backup routines")
+    except Exception as exc:
+        logger.warning("Error fetching backup routines for %s: %s", px.name, exc)
+        inventory.errors += 1
+        return inventory
 
-    netbox_endpoint_id = await _get_netbox_endpoint_id(nb, px)
-    if netbox_endpoint_id is None:
-        logger.warning(
-            "Skipping backup routines for Proxmox session '%s': "
-            "no matching ProxmoxEndpoint found in NetBox plugin.",
-            px.name,
-        )
-        return []
-
-    payloads = []
+    seen: set[str] = set()
     for job in backup_jobs:
+        job_id = job.get("id") if isinstance(job, dict) else None
+        if not isinstance(job_id, str) or not job_id.strip():
+            logger.warning("Missing or invalid backup job ID for endpoint %s", netbox_endpoint_id)
+            inventory.errors += 1
+            continue
+        if job_id in seen:
+            logger.warning("Duplicate backup job ID for endpoint %s", netbox_endpoint_id)
+            inventory.errors += 1
+            continue
+        seen.add(job_id)
         try:
-            job_id = job.get("id", "")
-            if not job_id:
-                continue
-
             retention = _parse_retention(job)
-            payloads.append(
+            inventory.payloads.append(
                 {
                     "job_id": job_id,
                     "endpoint": netbox_endpoint_id,
@@ -253,85 +267,51 @@ async def _fetch_session_payloads(px, nb, results: dict) -> list[dict]:  # noqa:
             )
         except Exception as e:
             logger.warning("Error building payload for backup routine %s: %s", job.get("id"), e)
-            results["errors"] += 1
+            inventory.errors += 1
 
-    return payloads
+    return inventory
 
 
-async def _mark_stale_routines(nb: object, synced_payloads: list[dict]) -> int:
-    """PATCH any existing backup routine not in synced_payloads to status='stale'."""
-    synced_keys = {(p["endpoint"], p["job_id"]) for p in synced_payloads}
-    try:
-        all_existing = await rest_list_paginated_async(nb, "/api/plugins/proxbox/backup-routines/")
-        stale_updates = []
-        for record in all_existing:
-            serialized = record.serialize()
-            ep_id = _extract_fk_id(serialized.get("endpoint"))
-            job_id = serialized.get("job_id")
-            current_status = _extract_choice_value(serialized.get("status"))
-            record_id = serialized.get("id")
-            if record_id and (ep_id, job_id) not in synced_keys and current_status != "stale":
-                stale_updates.append({"id": record_id, "status": "stale"})
-        if stale_updates:
-            await rest_bulk_patch_async(nb, "/api/plugins/proxbox/backup-routines/", stale_updates)
-            logger.info("Marked %s backup routine(s) as stale", len(stale_updates))
-        return len(stale_updates)
-    except Exception as exc:
-        logger.warning("Failed to mark stale backup routines: %s", exc)
+async def _mark_stale_routines(nb: object, inventory: _RoutineInventory) -> int:
+    """Only retire active jobs missing from this endpoint's complete inventory."""
+    if inventory.errors:
         return 0
+    synced_ids = {p["job_id"] for p in inventory.payloads}
+    existing = await rest_list_paginated_async(
+        nb,
+        "/api/plugins/proxbox/backup-routines/",
+        base_query={"endpoint": inventory.endpoint_id, "status": "active"},
+    )
+    stale_updates = []
+    for record in existing:
+        row = record.serialize()
+        job_id = row.get("job_id")
+        endpoint_id = _extract_fk_id(row.get("endpoint"))
+        # Never rely on server-side filters alone for a destructive state change.
+        if (
+            type(endpoint_id) is int
+            and endpoint_id == inventory.endpoint_id
+            and _extract_choice_value(row.get("status")) == "active"
+            and type(row.get("id")) is int
+            and row["id"] > 0
+            and isinstance(job_id, str)
+            and job_id.strip()
+            and job_id not in synced_ids
+        ):
+            stale_updates.append({"id": row["id"], "status": "stale"})
+    if stale_updates:
+        await rest_bulk_patch_async(nb, "/api/plugins/proxbox/backup-routines/", stale_updates)
+    return len(stale_updates)
 
 
-async def sync_all_backup_routines(
-    netbox_session,
-    pxs: ProxmoxSessionsDep,
-    *,
-    bridge: "WebSocketSSEBridge | None" = None,
-) -> dict:
-    """Sync all backup routines (vzdump schedules) from Proxmox to NetBox using bulk operations.
-
-    Args:
-        netbox_session: NetBox async session.
-        pxs: Proxmox sessions dependency.
-        bridge: Optional SSE bridge for streaming progress events.
-
-    Returns:
-        Dict with sync results (created, updated, errors counts).
-    """
-    nb = netbox_session
-    results: dict = {"created": 0, "updated": 0, "stale": 0, "errors": 0}
-
-    fetch_tasks = [_fetch_session_payloads(px, nb, results) for px in pxs]
-    all_payloads_by_session = await asyncio.gather(*fetch_tasks, return_exceptions=True)
-
-    all_payloads: list[dict] = []
-    for payload_list in all_payloads_by_session:
-        if isinstance(payload_list, list):
-            all_payloads.extend(payload_list)
-
-    if not all_payloads:
-        logger.info("No backup routines to sync")
-        if bridge:
-            await bridge.emit_phase_summary(
-                phase="backup-routines",
-                message="No backup routines found in Proxmox",
-            )
-        return results
-
-    # Emit discovery so the live panel shows how many items will be processed
-    if bridge:
-        await bridge.emit_discovery(
-            phase="backup-routines",
-            items=[
-                {"name": str(p.get("job_id", "")), "type": "backup-routine"} for p in all_payloads
-            ],
-            message=f"Discovered {len(all_payloads)} backup routine(s) to synchronize",
-        )
-
-    try:
+async def _reconcile_inventory(nb, inventory: _RoutineInventory, results: dict) -> bool:
+    """Reconcile valid jobs even if malformed records prevent stale detection."""
+    if inventory.payloads:
         reconcile_result = await rest_bulk_reconcile_async(
             nb,
             "/api/plugins/proxbox/backup-routines/",
-            payloads=all_payloads,
+            payloads=inventory.payloads,
+            base_query={"endpoint": inventory.endpoint_id},
             lookup_fields=["job_id", "endpoint"],
             schema=dict,
             current_normalizer=lambda record: {
@@ -357,41 +337,95 @@ async def sync_all_backup_routines(
             },
         )
 
-        results["created"] = reconcile_result.created
-        results["updated"] = reconcile_result.updated
+        results["created"] += reconcile_result.created
+        results["updated"] += reconcile_result.updated
         results["errors"] += reconcile_result.failed
-        results["stale"] = await _mark_stale_routines(nb, all_payloads)
+        return not reconcile_result.failed
+    return True
 
-        logger.info(
-            "Backup routines sync completed: created=%s, updated=%s, stale=%s, failed=%s",
-            reconcile_result.created,
-            reconcile_result.updated,
-            results["stale"],
-            reconcile_result.failed,
+
+async def _collect_inventories(nb, pxs, results: dict) -> list[_RoutineInventory]:
+    """Ignore ambiguous scopes rather than letting one session retire another's jobs."""
+    fetched = await asyncio.gather(
+        *(_fetch_session_payloads(px, nb) for px in pxs), return_exceptions=True
+    )
+    inventories = []
+    for item in fetched:
+        if isinstance(item, _RoutineInventory):
+            inventories.append(item)
+            results["errors"] += item.errors
+        else:
+            if isinstance(item, BaseException):
+                logger.warning("Backup routine discovery failed: %s", item)
+            results["errors"] += 1
+
+    counts = Counter(item.endpoint_id for item in inventories)
+    for endpoint_id, count in counts.items():
+        if count > 1:
+            logger.warning("Skipping %s backup inventories for endpoint %s", count, endpoint_id)
+            results["errors"] += 1
+    return [item for item in inventories if counts[item.endpoint_id] == 1]
+
+
+async def sync_all_backup_routines(
+    netbox_session,
+    pxs: ProxmoxSessionsDep,
+    *,
+    bridge: "WebSocketSSEBridge | None" = None,
+) -> dict:
+    """Sync all backup routines (vzdump schedules) from Proxmox to NetBox using bulk operations.
+
+    Args:
+        netbox_session: NetBox async session.
+        pxs: Proxmox sessions dependency.
+        bridge: Optional SSE bridge for streaming progress events.
+
+    Returns:
+        Dict with sync results (created, updated, stale, errors counts).
+    """
+    nb = netbox_session
+    results: dict = {"created": 0, "updated": 0, "stale": 0, "errors": 0}
+
+    unique = await _collect_inventories(nb, pxs, results)
+    if bridge:
+        items = [
+            {"name": p["job_id"], "type": "backup-routine"}
+            for inventory in unique
+            for p in inventory.payloads
+        ]
+        if items:
+            await bridge.emit_discovery(
+                phase="backup-routines",
+                items=items,
+                message=f"Discovered {len(items)} backup routine(s) to synchronize",
+            )
+
+    for inventory in unique:
+        failure_count = len(inventory.payloads) or 1
+        try:
+            if await _reconcile_inventory(nb, inventory, results):
+                failure_count = 1
+                results["stale"] += await _mark_stale_routines(nb, inventory)
+        except Exception as exc:
+            message = f"Backup routines sync failed for endpoint {inventory.endpoint_id}: {exc}"
+            logger.error(message, exc_info=True)
+            results["errors"] += failure_count
+            if bridge:
+                await bridge.emit_error_detail(
+                    message=message, category="internal", phase="backup-routines", detail=str(exc)
+                )
+
+    summary = (
+        f"Backup routines sync completed: {results['created']} created, "
+        f"{results['updated']} updated, {results['stale']} stale, {results['errors']} failed"
+    )
+    logger.info(summary)
+    if bridge:
+        await bridge.emit_phase_summary(
+            phase="backup-routines",
+            created=results["created"],
+            updated=results["updated"],
+            failed=results["errors"],
+            message=summary,
         )
-
-        if bridge:
-            await bridge.emit_phase_summary(
-                phase="backup-routines",
-                created=reconcile_result.created,
-                updated=reconcile_result.updated,
-                failed=reconcile_result.failed,
-                message=(
-                    f"Backup routines sync completed: {reconcile_result.created} created, "
-                    f"{reconcile_result.updated} updated, {results['stale']} stale, "
-                    f"{reconcile_result.failed} failed"
-                ),
-            )
-
-    except Exception as e:
-        logger.error("Error during bulk backup routines reconciliation: %s", e, exc_info=True)
-        results["errors"] = len(all_payloads)
-        if bridge:
-            await bridge.emit_error_detail(
-                message=f"Backup routines bulk reconciliation failed: {e}",
-                category="internal",
-                phase="backup-routines",
-                detail=str(e),
-            )
-
     return results
