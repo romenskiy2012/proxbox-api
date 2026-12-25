@@ -1112,6 +1112,8 @@ async def _prepare_vm_from_config(
 
 
 def _vm_dependency_error_detail(error: Exception) -> str:
+    if isinstance(error, ProxboxException) and error.redact_log_details:
+        return _vm_task_failure_reason(error)
     details: list[str] = []
     for attr_name in ("detail", "python_exception"):
         value = getattr(error, attr_name, None)
@@ -4326,28 +4328,35 @@ async def _emit_vm_dependency_complete(
         )
 
 
+def _vm_dependency_failure(error: Exception) -> ProxboxException:
+    # Construct the wrapper from safe detail before logging or emitting any event.
+    detail = _vm_dependency_error_detail(error)
+    private = isinstance(error, ProxboxException) and error.redact_log_details
+    return ProxboxException(
+        message="Error creating Virtual Machine dependent objects (cluster, device, tag and role)",
+        detail=detail,
+        python_exception=None if private else f"Error: {detail}",
+        redact_log_details=private,
+        public_python_exception=detail if private else None,
+    )
+
+
 async def _raise_vm_dependency_error(
     context: _VMCreateContext,
     vm_name: str,
     error: Exception,
 ) -> None:
-    detail = _vm_dependency_error_detail(error)
+    failure = _vm_dependency_failure(error)
     if context.bridge is not None:
         await context.bridge.emit_error_detail(
             message="Failed to resolve VM dependencies",
             category=ErrorCategory.VALIDATION,
             phase="virtual-machines",
             item={"name": vm_name},
-            detail=detail,
+            detail=str(failure.detail),
             suggestion="Check cluster, node device, and VM role mappings in NetBox",
         )
-    raise ProxboxException(
-        message=(
-            "Error creating Virtual Machine dependent objects (cluster, device, tag and role)"
-        ),
-        detail=detail,
-        python_exception=f"Error: {detail}",
-    )
+    raise failure from None
 
 
 async def _build_vm_task_payload(
@@ -5193,6 +5202,19 @@ def _flatten_network_vm_results(
     return flattened_results, failed_count
 
 
+def _vm_task_failure_reason(error: Exception) -> str:
+    """Choose a non-empty warning without exposing private upstream details."""
+    if isinstance(error, ProxboxException):
+        if error.redact_log_details:
+            return (error.public_python_exception or "").strip() or type(error).__name__
+        for reason in (error.python_exception, error.message):
+            if isinstance(reason, str) and reason.strip():
+                return reason.strip()
+        return type(error).__name__
+
+    return str(error).strip() or type(error).__name__
+
+
 def _log_network_vm_task_failures(result_list: list) -> None:
     logger.debug("VM creation gather complete: %d cluster result(s)", len(result_list))
     for cluster_result in result_list:
@@ -5200,10 +5222,7 @@ def _log_network_vm_task_failures(result_list: list) -> None:
             continue
         for result in cluster_result:
             if isinstance(result, Exception):
-                logger.warning(
-                    "VM sub-task failed: %s",
-                    getattr(result, "python_exception", str(result)),
-                )
+                logger.warning("VM sub-task failed: %s", _vm_task_failure_reason(result))
 
 
 async def _run_network_vm_sync(context: _VMCreateContext) -> object:
@@ -5495,14 +5514,7 @@ async def create_virtual_machines(
     try:
         await _precompute_vm_dependencies(context)
     except Exception as error:
-        detail = _vm_dependency_error_detail(error)
-        raise ProxboxException(
-            message=(
-                "Error creating Virtual Machine dependent objects (cluster, device, tag and role)"
-            ),
-            detail=detail,
-            python_exception=f"Error: {detail}",
-        )
+        raise _vm_dependency_failure(error) from None
 
     prepare_context = _vm_preparation_context(context)
     if not sync_vm_network:
