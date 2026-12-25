@@ -50,6 +50,15 @@ def _is_algorithmic_variant(name: str, candidate: str) -> bool:
     return match.group("base").casefold() == cand_cf
 
 
+def is_operator_vm_name(existing: str, candidate: str, last_synced: str | None) -> bool:
+    """Keep edits unless the stored name is explained by the current or last observation."""
+    return (
+        bool(existing)
+        and not _is_algorithmic_variant(existing, candidate)
+        and not (last_synced and _is_algorithmic_variant(existing, last_synced))
+    )
+
+
 def _pick_suffix(candidate: str, used_names_in_cluster: set[str]) -> tuple[str, int]:
     """Return ``(resolved_name, suffix_index)`` for ``candidate``.
 
@@ -79,6 +88,7 @@ async def resolve_unique_vm_name(
     used_names_in_cluster: set[str],
     existing_vm_by_vmid: dict[int, dict] | None = None,
     last_synced_proxmox_name: str | None = None,
+    names_pre_released: bool = False,
 ) -> NameResolution:
     """Resolve a deterministic, NetBox-unique VM name within one NetBox cluster.
 
@@ -95,6 +105,9 @@ async def resolve_unique_vm_name(
         Proxmox cluster label, used purely for SSE telemetry.
     candidate:
         Bare Proxmox VM name.
+    names_pre_released:
+        The bulk pre-pass has already released outgoing names. An earlier VM
+        may now own the old name, so it must not be discarded a second time.
     proxmox_vmid:
         Proxmox VMID, used to look up the NetBox record for operator-rename
         detection.
@@ -138,11 +151,7 @@ async def resolve_unique_vm_name(
             # first upgrade -- fall back to the historical assumption. Preserving
             # a name we are unsure about is the safer failure: it loses a rename,
             # where the opposite would destroy an operator's deliberate edit.
-            renamed_in_proxmox = bool(last_synced_proxmox_name) and (
-                existing_name == last_synced_proxmox_name
-                or _is_algorithmic_variant(existing_name, last_synced_proxmox_name)
-            )
-            if not renamed_in_proxmox:
+            if is_operator_vm_name(existing_name, candidate, last_synced_proxmox_name):
                 used_names_in_cluster.add(existing_name)
                 logger.info(
                     "name_collision: operator-renamed VM detected vmid=%s candidate=%r netbox_name=%r",
@@ -167,7 +176,8 @@ async def resolve_unique_vm_name(
             # The stored name is about to be replaced, so it must not stay in the
             # used-name set -- otherwise this VM's own old name could push its new
             # name to a " (2)" suffix.
-            used_names_in_cluster.discard(existing_name)
+            if not names_pre_released:
+                used_names_in_cluster.discard(existing_name)
 
     resolved, idx = _pick_suffix(candidate, used_names_in_cluster)
     used_names_in_cluster.add(resolved)

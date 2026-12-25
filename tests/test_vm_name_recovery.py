@@ -6,8 +6,8 @@ interfaces, and for NetBox VM rows that end up with a blank ``name``:
 1. A blank-name NetBox VM is still matchable by its complete stored Proxmox
    ownership identity instead of being rejected because its name is blank.
 2. Only a VM with neither a name nor a ``proxmox_vm_id`` is rejected.
-3. A blank Proxmox VM name is normalized to a deterministic ``vm-<vmid>`` so a
-   nameless NetBox record is never created in the first place.
+3. Missing names are resolved from guest config before falling back to
+   ``vm-<vmid>`` for a new NetBox record.
 4. Transient per-interface failures are retried and, when they persist, are
    counted and surfaced rather than silently swallowed.
 """
@@ -16,11 +16,15 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
 from proxbox_api.exception import ProxboxException
-from proxbox_api.proxmox_to_netbox.models import ProxmoxVmResourceInput
+from proxbox_api.proxmox_to_netbox.models import (
+    ProxmoxToNetBoxVirtualMachine,
+    ProxmoxVmResourceInput,
+)
 from proxbox_api.routes.virtualization.virtual_machines import create_virtual_machines, sync_vm
 from proxbox_api.routes.virtualization.virtual_machines.sync_vm import (
     create_virtual_machine_by_netbox_id,
@@ -169,10 +173,79 @@ def test_by_netbox_id_fails_closed_when_name_and_vmid_missing(monkeypatch):
     assert "no typed Proxbox sync-state owner" in str(excinfo.value.detail)
 
 
-def test_proxmox_vm_resource_input_fills_blank_name():
-    """A blank Proxmox name falls back to a deterministic vm-<vmid>."""
-    resource = ProxmoxVmResourceInput(vmid=101, name="", node="pve01", type="qemu")
-    assert resource.name == "vm-101"
+@pytest.mark.parametrize(
+    ("vm_type", "name", "config", "expected"),
+    [
+        ("qemu", "live", {"name": "older"}, "live"),
+        ("qemu", None, {"name": "from-config"}, "from-config"),
+        ("qemu", "  ", {"name": "  "}, "vm-101"),
+        ("lxc", "", {"name": "wrong", "hostname": "container"}, "container"),
+        ("lxc", None, {"name": "wrong"}, "vm-101"),
+    ],
+)
+def test_create_body_uses_the_guest_specific_config_name(vm_type, name, config, expected):
+    resource = ProxmoxVmResourceInput(vmid=101, name=name, node="pve01", type=vm_type)
+    vm = ProxmoxToNetBoxVirtualMachine(resource=resource, config=config, cluster_id=1)
+    assert vm.as_netbox_create_body().name == expected
+
+
+def test_netbox_create_body_fills_missing_name():
+    resource = ProxmoxVmResourceInput(vmid=101, node="pve01", type="qemu")
+    vm = ProxmoxToNetBoxVirtualMachine(resource=resource, cluster_id=1)
+    assert resource.name is None
+    assert vm.as_netbox_create_body().name == "vm-101"
+
+
+async def test_network_name_prepass_scopes_config_names_and_failures_by_endpoint(monkeypatch):
+    # The same cluster name and VMID on two endpoints must not share a config or name.
+    context = SimpleNamespace(
+        nb=object(),
+        bridge=None,
+        px_list=[1, 2],
+        cluster_status_list=[],
+        ordered_endpoint_ids=[1, 2],
+        cluster_dependency_cache={
+            (1, "lab"): {"cluster": {"id": 10}},
+            (2, "lab"): {"cluster": {"id": 20}},
+        },
+        filtered_cluster_resources=[
+            {"lab": [{"type": "qemu", "vmid": 101}, {"type": "qemu", "vmid": 102}]},
+            {"lab": [{"type": "qemu", "vmid": 101}, {"type": "lxc", "vmid": 103, "name": "db"}]},
+        ],
+        network_name_configs={},
+    )
+    reads = []
+
+    async def get_config(*, pxs, vmid, **kwargs):
+        reads.append((pxs[0], vmid))
+        if vmid == 102:
+            raise TimeoutError("config unavailable")
+        return {"name": f"web-{pxs[0]}"}
+
+    async def snapshot(*args, **kwargs):
+        return [{"id": 91, "cluster": {"id": 10}, "name": "web-1"}]
+
+    async def no_sidecars(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(sync_vm, "get_vm_config", get_config)
+    monkeypatch.setattr(sync_vm, "_load_netbox_virtual_machine_snapshot", snapshot)
+    monkeypatch.setattr(sync_vm, "_hydrate_vm_snapshot_with_sidecar_identity", no_sidecars)
+    monkeypatch.setattr(sync_vm, "load_vm_last_synced_names", no_sidecars)
+    vm_context = cast(sync_vm._VMCreateContext, context)
+    await sync_vm._resolve_network_vm_names(vm_context)
+
+    assert sorted(reads) == [(1, 101), (1, 102), (2, 101)]
+    assert context.default_resolved_vm_names == {
+        (1, "lab", 101, "qemu"): "web-1 (2)",
+        (2, "lab", 101, "qemu"): "web-2",
+        (2, "lab", 103, "lxc"): "db",
+    }
+    with pytest.raises(TimeoutError, match="config unavailable"):
+        await sync_vm._create_network_vm_task(
+            vm_context, "lab", {"type": "qemu", "vmid": 102}, 1, 1, None
+        )
+    assert reads.count((1, 102)) == 1
 
 
 def test_proxmox_vm_resource_input_keeps_real_name():

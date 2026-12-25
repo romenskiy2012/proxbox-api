@@ -389,6 +389,26 @@ async def _list_sidecar_vm_uid_candidates(
     return candidates, refused
 
 
+def _resolved_vm_sidecar(
+    selected: _VMIdentityCandidate, matches: list[_VMIdentityCandidate]
+) -> dict[str, object] | None:
+    """Keep the selected identity but only trust a name the matching rows agree on."""
+    if len(matches) == 1:
+        return selected.sidecar
+    names = {
+        name
+        for match in matches
+        if (name := _sidecar_text((match.sidecar or {}).get("proxmox_vm_name")))
+    }
+    previous = _collapse_vm_last_synced_name(selected.record_id, names)
+    sidecar = dict(selected.sidecar or {})
+    if previous:
+        sidecar["proxmox_vm_name"] = previous
+    else:
+        sidecar.pop("proxmox_vm_name", None)
+    return sidecar
+
+
 async def _resolve_vm_uid_candidate(
     nb: object,
     *,
@@ -432,7 +452,7 @@ async def _resolve_vm_uid_candidate(
             record=candidate.record,
             record_id=candidate.record_id,
             source=candidate.source,
-            sidecar=candidate.sidecar,
+            sidecar=_resolved_vm_sidecar(candidate, candidates),
         ),
         False,
     )
@@ -489,7 +509,7 @@ async def _materialize_unique_vm_identity_candidate(
             record=record,
             record_id=record_id,
             source=sidecar_candidate.source,
-            sidecar=sidecar_candidate.sidecar,
+            sidecar=_resolved_vm_sidecar(sidecar_candidate, matching),
         ),
         False,
     )

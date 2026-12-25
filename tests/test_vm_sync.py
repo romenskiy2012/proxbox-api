@@ -843,7 +843,13 @@ def test_build_netbox_virtual_machine_payload_sets_lxc_vm_type(monkeypatch):
     assert sync_state["proxmox_vm_type"] == "lxc"
 
 
-def test_default_vm_sync_network_preserves_operator_rename_with_sidecar(monkeypatch):
+@pytest.mark.parametrize(
+    ("reported", "configured", "expected_observation"),
+    [("web-01", None, "web-01"), (None, "web-02", "web-02"), ("  ", None, None)],
+)
+def test_default_vm_sync_network_preserves_operator_rename_with_sidecar(
+    monkeypatch, reported, configured, expected_observation
+):
     existing_vm = {
         "id": 55,
         "name": "gateway-prod",
@@ -895,8 +901,12 @@ def test_default_vm_sync_network_preserves_operator_rename_with_sidecar(monkeypa
     async def _fake_existing_resolution(*_args, **_kwargs):
         return SimpleNamespace(record=existing_vm, record_id=55, source="sidecar")
 
+    config_reads = 0
+
     def _fake_get_vm_config(**_kwargs):
-        return {}
+        nonlocal config_reads
+        config_reads += 1
+        return {"name": configured} if configured else {}
 
     async def _fake_write_sidecar(*_args, **kwargs):
         sidecar_kwargs.update(kwargs)
@@ -953,7 +963,7 @@ def test_default_vm_sync_network_preserves_operator_rename_with_sidecar(monkeypa
                     "cluster-a": [
                         {
                             "type": "qemu",
-                            "name": "web-01",
+                            "name": reported,
                             "node": "pve01",
                             "vmid": 101,
                             "status": "running",
@@ -974,7 +984,8 @@ def test_default_vm_sync_network_preserves_operator_rename_with_sidecar(monkeypa
     assert vm_reconcile_payloads[0]["name"] == "gateway-prod"
     assert result[0]["name"] == "gateway-prod"
     assert sidecar_kwargs["virtual_machine_id"] == 55
-    assert sidecar_kwargs["proxmox_vm_name"] == "web-01"
+    assert sidecar_kwargs["proxmox_vm_name"] == expected_observation
+    assert config_reads == 1
 
 
 def test_build_virtual_machine_transform_requires_cluster_id(monkeypatch):
