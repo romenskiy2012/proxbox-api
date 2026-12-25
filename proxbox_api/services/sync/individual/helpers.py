@@ -11,10 +11,9 @@ from proxbox_api.services.sync.sync_state_reader import (
 )
 from proxbox_api.services.sync.vm_helpers import (
     build_guest_mac_index,
-    iter_proxmox_net_config_items,
     merged_guest_iface_from_mac_index,
     normalized_mac,
-    parse_key_value_string,
+    parse_proxmox_net_configs,
     resolve_netbox_cluster_id_by_name,
 )
 from proxbox_api.services.sync.vmid_helpers import extract_proxmox_session_endpoint_id
@@ -217,12 +216,11 @@ def parse_disk_config_entry(raw_value: object) -> dict[str, str]:
 
 def extract_net_interface_config(vm_config: dict[str, object]) -> dict[str, dict[str, str]]:
     """Extract parsed netX interface entries from a VM config payload."""
-    net_config: dict[str, dict[str, str]] = {}
-    for key, value in iter_proxmox_net_config_items(vm_config):
-        config_entry = parse_key_value_string(value)
-        if config_entry:
-            net_config[key] = config_entry
-    return net_config
+    return {
+        key: config
+        for entry in parse_proxmox_net_configs(vm_config)
+        for key, config in entry.items()
+    }
 
 
 def serialize_record(record: object) -> dict[str, object] | None:

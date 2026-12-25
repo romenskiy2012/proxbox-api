@@ -10,6 +10,7 @@ from typing import Literal
 
 from proxbox_api.logger import logger
 from proxbox_api.schemas.sync import SyncOverwriteFlags
+from proxbox_api.utils.type_guards import is_valid_mac
 
 PrimaryIPPreference = Literal["ipv4", "ipv6"]
 
@@ -18,6 +19,25 @@ _VM_DISK_AGGREGATE_ERROR_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _PROXMOX_NET_CONFIG_KEY_RE = re.compile(r"^net(\d+)$")
+
+# QEMU net<N> accepts macaddr or an alias of it named after the model.
+# virtio and the explicit LXC hwaddr already have dedicated handling.
+_QEMU_MAC_KEYS = (
+    "macaddr",
+    "e1000",
+    "e1000-82540em",
+    "e1000-82544gc",
+    "e1000-82545em",
+    "e1000e",
+    "i82551",
+    "i82557b",
+    "i82559er",
+    "ne2k_isa",
+    "ne2k_pci",
+    "pcnet",
+    "rtl8139",
+    "vmxnet3",
+)
 
 # NetBox's MultiValueNumberFilter consumes repeated query values (for example,
 # ``?id=1&id=2``).  Keep each request comfortably below common proxy/request-line
@@ -590,6 +610,13 @@ def parse_proxmox_net_configs(
                 type(network_info).__name__,
             )
             continue
+        # QEMU encodes the MAC in the model key. Keep the original entry and
+        # expose the same fallback used for explicit hwaddr throughout sync.
+        if not network_dict.get("virtio") and not network_dict.get("hwaddr"):
+            for key in _QEMU_MAC_KEYS:
+                if (mac := network_dict.get(key)) and is_valid_mac(mac):
+                    network_dict["hwaddr"] = mac
+                    break
         networks.append({network_name: network_dict})
     return networks
 

@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from proxbox_api.services.sync import mac_address, network
 
 MAC = "aa:bb:cc:dd:ee:ff"
 IP = "192.0.2.10/24"
+QEMU_MODELS = ("virtio", "e1000", "e1000e", "vmxnet3", "rtl8139")
 
 
 def _stage(monkeypatch, rows, *, agent=False, strategy="legacy_rename", use_names=True):
@@ -416,3 +418,147 @@ async def test_silent_mac_chain_cannot_displace_explicit_name(monkeypatch):
         ("net1", 43),
         ("net2", 44),
     ]
+
+
+async def test_collision_restores_silent_mac_owners_before_binding(monkeypatch):
+    # B is the only reported NIC. Its new name collides with C and the
+    # fallback to net1 also displaces A, which NetBox already knows as net1.
+    macs = (MAC, "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02")
+    names = ("net1", "net0", "net2")
+    rows = [
+        {"id": 42 + i, "virtual_machine": 11, "name": names[i], "mac_address": mac}
+        for i, mac in enumerate(macs)
+    ]
+    ctx, source, _ = _stage(monkeypatch, rows, strategy="legacy_rename")
+    source.vm_config = {f"net{i}": f"virtio={mac}" for i, mac in enumerate(macs)}
+    source.guest_agent_interfaces = [{"name": "net2", "mac_address": macs[1]}]
+    nics = await sync_vm._plan_staged_vm_nics(ctx, source, require_ids=True)
+    assert [(nic.mac, nic.name, nic.interface_id) for nic in nics] == [
+        (row["mac_address"], row["name"], row["id"]) for row in rows
+    ]
+
+
+@pytest.mark.parametrize(
+    "model0,model1",
+    [*product(QEMU_MODELS, repeat=2), ("e1000", "e1000-82540em"), ("pcnet", "vmxnet3")],
+)
+@pytest.mark.parametrize(
+    "strategy",
+    ["guest_os_model", "legacy_rename"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("visible", [0, 1, 2], ids=["only-net0", "only-net1", "both"])
+async def test_partial_guest_report_keeps_only_the_mac_matched_owner(
+    monkeypatch, strategy, reverse, visible, model0, model1
+):
+    macs = (MAC, "aa:bb:cc:dd:ee:01")
+    addresses = ("192.0.2.10", "192.0.2.11")
+    names = ("net1", "net0") if strategy == "legacy_rename" else ("net0", "net1")
+    rows = [
+        {"id": 42 + i, "virtual_machine": 11, "name": names[i], "mac_address": macs[i]}
+        for i in range(2)
+    ]
+    ctx, source, _ = _stage(monkeypatch, None, strategy=strategy)
+    source.vm_config = {
+        "net0": f"{model0}={macs[0]},bridge=vmbr0",
+        "net1": f"{model1}={macs[1]},bridge=vmbr0",
+    }
+    if reverse:
+        source.vm_config = dict(reversed(source.vm_config.items()))
+    known = [0, 1] if visible == 2 else [visible]
+    source.guest_agent_interfaces = [
+        {
+            "name": f"net{1 - i}",
+            "mac_address": macs[i],
+            "ip_addresses": [{"ip_address": addresses[i], "prefix": 24, "ip_address_type": "ipv4"}],
+        }
+        for i in known
+    ]
+    ctx.overwrite_flags = None
+    existing = [
+        {
+            "id": 700 + i,
+            "address": f"{addresses[i]}/24",
+            "assigned_object_id": 42 + i,
+            "assigned_object_type": "virtualization.vminterface",
+            "vrf": None,
+            "tags": [{"slug": "proxbox"}],
+        }
+        for i in range(2)
+    ]
+
+    # Only the reported NICs may lose a previously managed address.
+    existing.extend(
+        {**existing[i], "id": 800 + i, "address": f"192.0.2.{20 + i}/24"} for i in range(2)
+    )
+
+    async def inventory(_nb, path, *, query):
+        if path == "/api/virtualization/interfaces/":
+            return rows
+        assert path == "/api/ipam/ip-addresses/"
+        if "vminterface_id" in query:
+            return [r for r in existing if r["assigned_object_id"] == query["vminterface_id"]]
+        return [r for r in existing if r["address"].split("/")[0] in query["address"]]
+
+    reconcile = AsyncMock(return_value=SimpleNamespace(records=[]))
+    delete = AsyncMock(return_value=1)
+    monkeypatch.setattr(netbox_rest, "rest_list_async", inventory)
+    monkeypatch.setattr(network, "rest_list_async", inventory)
+    monkeypatch.setattr(network, "rest_bulk_reconcile_async", reconcile)
+    monkeypatch.setattr(network, "rest_bulk_delete_async", delete)
+
+    # Full VM sync and both staged passes must agree on the guest address owner.
+    ctx.pxs = ctx.cluster_status = []
+    ctx.assign_vm_interface_ips = ctx.sync_vm_interface_macs = True
+    monkeypatch.setattr(sync_vm, "_resolve_vm_dns_name", AsyncMock(return_value=None))
+    tasks = await sync_vm._vm_task_interface_kwargs(
+        ctx,
+        cluster_name=source.cluster_name,
+        resource={"type": "qemu", "vmid": 101},
+        vm_config=source.vm_config,
+        virtual_machine=source.netbox_vm,
+        device=None,
+        now=ctx.now,
+        guest_interfaces=source.guest_agent_interfaces,
+    )
+    payloads, _ = await sync_vm._build_vm_interface_payloads(ctx, source)
+    assert [t["interface_name"] for t in tasks] == [p["name"] for p in payloads]
+    assert len({p["name"] for p in payloads}) == 2
+    assert sorted(t["guest_iface"]["mac_address"] for t in tasks if t["guest_iface"]) == sorted(
+        macs[i] for i in known
+    )
+    (
+        ctx.all_ip_payloads,
+        ctx.vms_with_first_ips,
+        ctx.all_ip_info,
+    ) = await sync_vm._collect_vm_ip_networks(ctx, source)
+    _, error = await sync_vm._bulk_reconcile_vm_ips(ctx)
+    assert error is None
+    planned = sorted(
+        (p["address"], p["assigned_object_id"])
+        for call in reconcile.await_args_list
+        for p in call.kwargs["payloads"]
+    )
+    removed = [pk for call in delete.await_args_list for pk in call.args[2]]
+    assert planned == sorted((f"{addresses[i]}/24", 42 + i) for i in known)
+    assert sorted(removed) == sorted(800 + i for i in known)
+
+
+async def test_partial_guest_keeps_ip_when_netbox_still_uses_slot_names(monkeypatch):
+    mac_b = "aa:bb:cc:dd:ee:01"
+    rows = [
+        {"id": 42, "virtual_machine": 11, "name": "net0", "mac_address": MAC},
+        {"id": 43, "virtual_machine": 11, "name": "net1", "mac_address": mac_b},
+    ]
+    ctx, source, _ = _stage(monkeypatch, rows, agent=True)
+    source.guest_agent_interfaces[0]["name"] = "net1"
+    source.vm_config["net1"] = f"virtio={mac_b}"
+    ips, _, _ = await sync_vm._collect_vm_ip_networks(ctx, source)
+    assert [(ip["address"], ip["assigned_object_id"]) for ip in ips] == [(IP, 42)]
+
+
+@pytest.mark.parametrize("mac", [None, MAC.upper(), MAC.replace(":", "-")])
+def test_name_fallback_requires_compatible_mac(mac):
+    guest = {"name": "net0", "mac_address": mac}
+    _, matched = sync_vm._match_vm_guest_interface("net0", {"virtio": MAC}, {"net0": guest}, {})
+    assert matched is guest
