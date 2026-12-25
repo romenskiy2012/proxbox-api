@@ -5,6 +5,7 @@ from __future__ import annotations
 import json as _json
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -167,6 +168,54 @@ async def test_vm_identity_resolver_prefers_sidecar(monkeypatch: pytest.MonkeyPa
         VIRTUAL_MACHINES_PATH,
         {"id": 42, "limit": 2},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_uid", [False, True], ids=["vmid", "uid"])
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        (("gateway", "web"), None),
+        (("web", "gateway"), None),
+        (("web", "web"), "web"),
+        (("", "web"), "web"),
+        (("web", ""), "web"),
+    ],
+)
+async def test_resolved_vm_name_requires_consistent_sidecar_evidence(
+    monkeypatch, use_uid, names, expected
+):
+    uid = "a234567a234567a23456"
+    rows = [
+        {
+            "id": i,
+            "virtual_machine": {"id": 55},
+            "proxmox_vm_id": 101,
+            "proxmox_endpoint_raw_id": 500,
+            "proxmox_cluster_uid": "cluster-a",
+            "proxmox_vm_uid": uid,
+            "proxmox_vm_name": name,
+        }
+        for i, name in enumerate(names, 1)
+    ]
+    monkeypatch.setattr(sync_state_reader, "_scan_sidecars", AsyncMock(return_value=(rows, False)))
+    existing = {"id": 55, "cluster": {"id": 1}, "name": "gateway"}
+    monkeypatch.setattr(sync_state_reader, "_fetch_vm_by_id", AsyncMock(return_value=existing))
+    result = await resolve_virtual_machine_by_sync_state(
+        object(),
+        proxmox_vm_id=101,
+        endpoint_id=500,
+        cluster_id=1,
+        cluster_uid="cluster-a" if use_uid else None,
+        vm_uid=uid if use_uid else None,
+        fail_on_ambiguous=True,
+    )
+    assert result is not None and result.record_id == 55
+    assert result.source == ("sidecar_uid" if use_uid else "sidecar")
+    assert result.sidecar is not None
+    assert result.sidecar.get("proxmox_vm_name") == expected
+    assert result.sidecar["proxmox_endpoint_raw_id"] == 500
+    assert tuple(row["proxmox_vm_name"] for row in rows) == names
 
 
 @pytest.mark.asyncio
