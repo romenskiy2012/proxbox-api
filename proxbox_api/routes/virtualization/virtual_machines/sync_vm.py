@@ -6522,8 +6522,38 @@ def _resolve_staged_nic_collisions(nics: list[_StagedVMNIC]) -> None:
                 conflicts.append(nic.slot)
 
 
+def _restore_silent_nic_names(nics: list[_StagedVMNIC], index: _VMInterfaceIndex) -> None:
+    """A synthetic slot is weaker evidence than a unique, previously observed MAC."""
+    moves: dict[str, _StagedVMNIC] = {}
+    reserved: list[str] = []
+    for nic in nics:
+        mac = normalize_mac(nic.mac)
+        target = index.unique_names.get(mac)
+        if (
+            target
+            and target != nic.slot
+            and nic.name == nic.slot
+            and not nic.config.get("name")
+            and not nic.guest
+            and (nic.slot not in index.ids or nic.slot in index.macs)
+        ):
+            moves[target] = nic
+        else:
+            reserved.append(nic.name)
+
+    # Reject moves into occupied names, propagating back along a chain.
+    # Closed permutations remain valid and must be applied together.
+    while reserved:
+        blocked = moves.pop(reserved.pop(), None)
+        if blocked is not None:
+            reserved.append(blocked.name)
+    for name, nic in moves.items():
+        nic.name = name
+
+
 def _bind_staged_vm_nics(nics: list[_StagedVMNIC], index: _VMInterfaceIndex) -> None:
-    """Reserve every exact match before an alias or MAC can claim its ID."""
+    """Reserve explicit names and restored identities before trying aliases."""
+    _restore_silent_nic_names(nics, index)
     claimed: set[int] = set()
     for nic in nics:
         exact = index.ids.get(nic.name)
@@ -6574,17 +6604,11 @@ def _unique_vm_nic_names(
 ) -> dict[str, str]:
     """Only reuse a MAC that identifies one config NIC and one NetBox interface."""
     configured = Counter()
-    reserved = set()
     for network in networks:
-        for slot, config in network.items():
+        for config in network.values():
             configured[normalize_mac(config.get("virtio") or config.get("hwaddr"))] += 1
-            reserved.update((slot, config.get("name", slot)))
     existing = Counter(macs.values())
-    return {
-        mac: name
-        for name, mac in macs.items()
-        if configured[mac] == existing[mac] == 1 and name not in reserved
-    }
+    return {mac: name for name, mac in macs.items() if configured[mac] == existing[mac] == 1}
 
 
 async def _load_vm_interface_index(

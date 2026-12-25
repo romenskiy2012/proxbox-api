@@ -10,7 +10,7 @@ from netbox_sdk.client import ApiResponse
 
 from proxbox_api import netbox_rest
 from proxbox_api.routes.virtualization.virtual_machines import sync_vm
-from proxbox_api.services.sync import network
+from proxbox_api.services.sync import mac_address, network
 
 MAC = "aa:bb:cc:dd:ee:ff"
 IP = "192.0.2.10/24"
@@ -335,3 +335,84 @@ async def test_fallback_chain_keeps_slot_names_unique(monkeypatch):
     payloads, metadata = await sync_vm._build_vm_interface_payloads(context, source)
     assert {row["name"] for row in payloads} == set(source.vm_config)
     assert len(metadata) == 4
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_guest_agent_outage_does_not_swap_primary_macs(monkeypatch, reverse):
+    """The same two NICs remain connected during all three inventory passes."""
+    mac_b = "aa:bb:cc:dd:ee:01"
+    rows = [
+        {"id": 42, "virtual_machine": 11, "name": "net1", "mac_address": MAC},
+        {"id": 43, "virtual_machine": 11, "name": "net0", "mac_address": mac_b},
+    ]
+    ctx, source, _ = _stage(monkeypatch, rows, strategy="legacy_rename")
+    ctx.sync_mac = True
+    source.vm_config = {"net0": f"virtio={MAC}", "net1": f"virtio={mac_b}"}
+    if reverse:
+        source.vm_config = dict(reversed(source.vm_config.items()))
+    guests = [{"name": r["name"], "mac_address": r["mac_address"]} for r in rows]
+    ids = {(r["name"], 11): r["id"] for r in rows}
+    # Match the strict NetBox lookup by both address and interface ID.
+    mac_ids = {(r["id"], r["mac_address"].upper()): i for i, r in enumerate(rows, 100)}
+    primary = {pk: mac_id for (pk, _mac), mac_id in mac_ids.items()}
+    changes = []
+
+    async def reconcile(_nb, _path, *, payload, **_kwargs):
+        key = (payload["assigned_object_id"], payload["mac_address"])
+        return {"id": mac_ids.setdefault(key, 100 + len(mac_ids))}
+
+    async def first(_nb, _path, *, query):
+        return {"primary_mac_address": {"id": primary[query["id"]]}}
+
+    async def patch(_nb, _path, pk, data):
+        primary[pk] = data["primary_mac_address"]
+        address = next(
+            mac for (owner, mac), value in mac_ids.items() if value == primary[pk] and owner == pk
+        )
+        next(row for row in rows if row["id"] == pk)["mac_address"] = address
+        changes.append((phase, pk, address))
+        return {"id": pk, **data}
+
+    monkeypatch.setattr(mac_address, "rest_reconcile_async", reconcile)
+    monkeypatch.setattr(mac_address, "rest_first_async", first)
+    monkeypatch.setattr(mac_address, "rest_patch_async", patch)
+    for phase, observed in [("online", guests), ("silent", []), ("back", guests)]:
+        source.guest_agent_interfaces = observed
+        source.guest_by_name = {g["name"]: g for g in observed}
+        source.guest_by_mac = sync_vm.build_guest_mac_index(observed)
+        payloads, ctx.all_interface_info = await sync_vm._build_vm_interface_payloads(ctx, source)
+        assert {p["name"] for p in payloads} == {"net0", "net1"}
+        await sync_vm._reconcile_vm_interface_macs(ctx, ids)
+    assert not changes, changes
+    assert len(mac_ids) == 2
+
+
+@pytest.mark.parametrize("strategy", ["legacy_rename", "guest_os_model"])
+async def test_silent_mac_cycle_respects_naming_strategy(monkeypatch, strategy):
+    macs = [MAC, "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+    rows = [
+        {"id": 42 + i, "virtual_machine": 11, "name": f"net{(i + 1) % 3}", "mac_address": mac}
+        for i, mac in enumerate(macs)
+    ]
+    ctx, source, _ = _stage(monkeypatch, rows, strategy=strategy)
+    source.vm_config = {f"net{i}": f"virtio={mac}" for i, mac in enumerate(macs)}
+    nics = await sync_vm._plan_staged_vm_nics(ctx, source, require_ids=True)
+    expected = [42, 43, 44] if strategy == "legacy_rename" else [44, 42, 43]
+    assert [nic.interface_id for nic in nics] == expected
+
+
+async def test_silent_mac_chain_cannot_displace_explicit_name(monkeypatch):
+    macs = [MAC, "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+    rows = [
+        {"id": 42 + i, "virtual_machine": 11, "name": f"net{i}", "mac_address": macs[i - 1]}
+        for i in range(3)
+    ]
+    ctx, source, _ = _stage(monkeypatch, rows)
+    source.vm_config = {f"net{i}": f"virtio={mac}" for i, mac in enumerate(macs)}
+    source.guest_agent_interfaces = [{"name": "net2", "mac_address": macs[2]}]
+    nics = await sync_vm._plan_staged_vm_nics(ctx, source, require_ids=True)
+    assert [(nic.name, nic.interface_id) for nic in nics] == [
+        ("net0", 42),
+        ("net1", 43),
+        ("net2", 44),
+    ]
