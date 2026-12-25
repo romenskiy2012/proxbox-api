@@ -2051,6 +2051,22 @@ async def _clear_reappeared_vm_marker(
     return True
 
 
+def _keep_resolved_vm_name(
+    existing: dict[str, object],
+    resolution: SyncStateVMResolution,
+    observed: str | None,
+) -> bool:
+    """Recheck name ownership when a VM appears after the initial snapshot."""
+    name = existing.get("name")
+    if not isinstance(name, str) or not name:
+        return False
+    if not observed:
+        return True
+    sidecar = getattr(resolution, "sidecar", None) or {}
+    previous = str(sidecar.get("proxmox_vm_name") or "").strip()
+    return is_operator_vm_name(name, observed, previous or None)
+
+
 async def _dispatch_vm_operation_queue(
     nb: object,
     operation_queue: list[_NetBoxVMOperation],
@@ -2205,8 +2221,12 @@ async def _dispatch_vm_operation_queue(
                             **recovery_flags,
                         )
                         recovery_patch_payload = dict(recovery_operation[0].patch_payload)
-                        if existing_record.get("name") and not proxmox_vm_name(
-                            operation.prepared.resource, operation.prepared.vm_config
+                        if _keep_resolved_vm_name(
+                            existing_record,
+                            existing_resolution,
+                            proxmox_vm_name(
+                                operation.prepared.resource, operation.prepared.vm_config
+                            ),
                         ):
                             recovery_patch_payload.pop("name", None)
                         decision = _role_decision(operation, existing_record)
@@ -4433,7 +4453,13 @@ async def _reconcile_vm_task_record(
     existing_record = (
         _to_mapping(existing_resolution.record) if existing_resolution is not None else None
     )
-    if existing_record and existing_record.get("name") and not proxmox_vm_name(resource, vm_config):
+    if (
+        existing_resolution
+        and existing_record
+        and _keep_resolved_vm_name(
+            existing_record, existing_resolution, proxmox_vm_name(resource, vm_config)
+        )
+    ):
         payload["name"] = existing_record["name"]
     snapshot_read = resolve_snapshot_read_from_scan(
         context.network_role_snapshot_scan,
