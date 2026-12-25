@@ -1258,8 +1258,13 @@ async def test_sidecar_writer_isolates_patch_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported", "configured"), [("vm-101", None), (None, "from-config"), (None, None)]
+)
 async def test_create_or_update_vm_accepts_typed_resource_and_writes_live_sidecar_payload(
     monkeypatch: pytest.MonkeyPatch,
+    reported: str | None,
+    configured: str | None,
 ) -> None:
     captured: dict[str, object] = {}
 
@@ -1267,7 +1272,8 @@ async def test_create_or_update_vm_accepts_typed_resource_and_writes_live_sideca
         return (4, 5, 0)
 
     async def _fake_reconcile(*_args, **_kwargs):
-        return {"id": 123, "name": "vm-101"}
+        captured["payload_name"] = _kwargs["payload"]["name"]
+        return {"id": 123, "name": captured["payload_name"]}
 
     async def _fake_cloudinit(*_args, **_kwargs) -> None:
         return None
@@ -1297,7 +1303,7 @@ async def test_create_or_update_vm_accepts_typed_resource_and_writes_live_sideca
         proxmox_resource=ProxmoxVmResourceInput.model_validate(
             {
                 "vmid": 101,
-                "name": "vm-101",
+                "name": reported,
                 "node": "pve-a",
                 "type": "qemu",
                 "status": "running",
@@ -1307,7 +1313,7 @@ async def test_create_or_update_vm_accepts_typed_resource_and_writes_live_sideca
                 "uid": "a234567a234567a23456",
             }
         ),
-        proxmox_config={"onboot": 1, "agent": 1},
+        proxmox_config={"onboot": 1, "agent": 1, "name": configured},
         cluster_id=11,
         device_id=22,
         role_id=33,
@@ -1318,6 +1324,8 @@ async def test_create_or_update_vm_accepts_typed_resource_and_writes_live_sideca
         cluster_uid="cluster-uid-a",
     )
 
+    assert captured["payload_name"] == (reported or configured or "vm-101")
+    assert captured["proxmox_vm_name"] == (reported or configured)
     assert captured["virtual_machine_id"] == 123
     assert captured["overwrite_custom_fields"] is True
     custom_fields = captured["custom_fields"]

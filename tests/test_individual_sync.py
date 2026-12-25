@@ -45,7 +45,8 @@ async def _run_individual_vm_name_sync(
     monkeypatch: pytest.MonkeyPatch,
     *,
     existing_name: str,
-    proxmox_name: str,
+    proxmox_name: str | None,
+    config_name: str | None = None,
     sidecar_rows: list[dict[str, object]],
 ) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
     existing_vm = {
@@ -71,7 +72,7 @@ async def _run_individual_vm_name_sync(
         )
 
     async def _fake_get_vm_config_individual(*_args, **_kwargs):
-        return {"onboot": 1, "agent": 1}
+        return {"onboot": 1, "agent": 1, "name": config_name}
 
     async def _fake_get_vm_resource_individual(*_args, **_kwargs):
         return {
@@ -569,6 +570,20 @@ async def test_sync_vm_individual_propagates_uid_transition_across_runs(monkeypa
     assert ("standalone-uid", vm_uid) in resolver_identities
     assert ("cluster-uid-a", None) in resolver_identities
     assert ("cluster-uid-a", vm_uid) in resolver_identities
+
+
+@pytest.mark.parametrize("config_name", [None, "web-02"])
+async def test_individual_missing_name_never_records_a_generated_name(monkeypatch, config_name):
+    result, payload, sidecar = await _run_individual_vm_name_sync(
+        monkeypatch,
+        existing_name="web-01",
+        proxmox_name=None,
+        config_name=config_name,
+        sidecar_rows=[{"id": 1, "virtual_machine": {"id": 55}, "proxmox_vm_name": "web-01"}],
+    )
+    assert result["error"] is None
+    assert payload["name"] == (config_name or "web-01")
+    assert sidecar["proxmox_vm_name"] == config_name
 
 
 @pytest.mark.asyncio

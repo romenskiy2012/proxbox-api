@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -59,6 +60,42 @@ def _prepared_vm(
         vm_type="qemu",
         sync_state_fields={"proxmox_endpoint_id": endpoint_id, "proxmox_vm_id": vmid},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recovered", "last_synced"), [(None, None), ("web", None), ("web", "web")]
+)
+async def test_missing_source_name_keeps_existing_name_reserved(
+    monkeypatch, recovered, last_synced
+):
+    # The lower VMID is processed first and must not claim the other VM's name.
+    new_vm = _prepared_vm(cluster_name="cluster-a", vmid=100, memory=2048)
+    new_vm.resource.pop("name")
+    new_vm.vm_config["name"] = new_vm.desired_payload["name"] = "gateway"
+    existing = _prepared_vm(cluster_name="cluster-a", vmid=101, memory=2048)
+    existing.resource["name"] = None
+    if recovered:
+        existing.vm_config["name"] = existing.desired_payload["name"] = recovered
+    previous = {55: last_synced} if last_synced else {}
+    monkeypatch.setattr(sync_vm, "load_vm_last_synced_names", AsyncMock(return_value=previous))
+    snapshot: list[dict[str, object]] = [
+        {
+            "id": 55,
+            "name": "gateway",
+            "cluster": {"id": 1, "name": "cluster-a"},
+            "proxmox_endpoint_id": 500,
+            "proxmox_vm_id": 101,
+            "proxmox_vm_type": "qemu",
+        }
+    ]
+
+    await sync_vm._resolve_vm_names_pre_pass([new_vm, existing], snapshot, None, nb=object())
+
+    assert existing.desired_payload["name"] == "gateway"
+    assert new_vm.desired_payload["name"] == "gateway (2)"
+    queue = sync_vm._build_vm_operation_queue([new_vm, existing], snapshot)
+    assert "name" not in queue[1].patch_payload
 
 
 def test_build_vm_operation_queue_classifies_ok_create_update():
@@ -781,7 +818,8 @@ async def test_commit_then_error_confirmation_avoids_rollback_and_false_lock(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_create_re_adopts_sidecar_vm(monkeypatch):
+@pytest.mark.parametrize("missing_name", [False, True])
+async def test_dispatch_create_re_adopts_sidecar_vm(monkeypatch, missing_name):
     calls: list[str] = []
 
     async def _unexpected_create(*_args, **_kwargs):
@@ -794,7 +832,7 @@ async def test_dispatch_create_re_adopts_sidecar_vm(monkeypatch):
             {
                 "record": {
                     "id": 6101,
-                    "name": "vm-301",
+                    "name": "preserved" if missing_name else "vm-301",
                     "status": "active",
                     "cluster": {"id": 1},
                     "device": {"id": 10},
@@ -812,6 +850,7 @@ async def test_dispatch_create_re_adopts_sidecar_vm(monkeypatch):
 
     async def _fake_patch(_nb, _path, record_id, payload):
         assert "role" not in payload
+        assert "name" not in payload
         calls.append(f"patch:{record_id}")
         return {"id": record_id, **payload}
 
@@ -825,6 +864,8 @@ async def test_dispatch_create_re_adopts_sidecar_vm(monkeypatch):
     monkeypatch.setattr(sync_vm, "resolve_netbox_write_concurrency", lambda: 1)
 
     prepared = _prepared_vm(cluster_name="cluster-a", vmid=301, memory=2048)
+    if missing_name:
+        prepared.resource.pop("name")
     queue = [sync_vm._NetBoxVMOperation(method="CREATE", prepared=prepared)]
 
     resolved, failed_keys = await sync_vm._dispatch_vm_operation_queue(
@@ -1527,3 +1568,31 @@ async def test_snapshot_cluster_completion_survives_read_failures(monkeypatch):
 
     assert await sync_vm._complete_vm_snapshot_clusters(object(), snapshot) == 1
     assert "cluster" not in snapshot[0]
+
+
+async def test_proxmox_rename_releases_a_name_only_once(monkeypatch):
+    first, renamed, last = [
+        _prepared_vm(cluster_name="cluster-a", vmid=vmid, memory=2048) for vmid in (100, 101, 102)
+    ]
+    for vm, name in [(first, "gateway"), (renamed, "web"), (last, "gateway")]:
+        vm.resource["name"] = None
+        vm.vm_config["name"] = vm.desired_payload["name"] = name
+    snapshot: list[dict[str, object]] = [
+        {
+            "id": 55,
+            "name": "gateway",
+            "cluster": {"id": 1, "name": "cluster-a"},
+            "proxmox_endpoint_id": 500,
+            "proxmox_vm_id": 101,
+            "proxmox_vm_type": "qemu",
+        }
+    ]
+    monkeypatch.setattr(
+        sync_vm, "load_vm_last_synced_names", AsyncMock(return_value={55: "gateway"})
+    )
+    await sync_vm._resolve_vm_names_pre_pass([last, renamed, first], snapshot, None, nb=object())
+    assert [vm.desired_payload["name"] for vm in (first, renamed, last)] == [
+        "gateway",
+        "web",
+        "gateway (2)",
+    ]
